@@ -25,6 +25,18 @@ class AdjacencyMutationProcessor(val mutation: AdjacencyMutation) : EntryProcess
     }
 }
 
+// Cold preload's one write per shard (TODO 1.39): per-entry Add rewrote the whole shard each time, O(degree²).
+// Merges, never replaces: a write-path Add landing between the store scan and this write must survive, and
+// `loaded` is kept. Its own Compact type: the Add/Remove serializer decodes an unknown kind as Remove.
+class AdjacencyBulkAddProcessor(val entries: Set<AdjacencyEntry>) : EntryProcessor<AdjacencyKey, AdjacencyValue, Void> {
+    override fun process(entry: MutableMap.MutableEntry<AdjacencyKey, AdjacencyValue>): Void? {
+        val current = entry.value?.entries ?: emptySet()
+        val updated = current + entries
+        if (updated.size != current.size) entry.setValue(AdjacencyValue(updated, entry.value?.loaded ?: false))
+        return null
+    }
+}
+
 // Per-(owner, direction) lifecycle, separate from AdjacencyMutationProcessor on purpose: that serializer decodes
 // an unknown kind as Remove, so an older member would misread a new kind. A new Compact type fails to
 // deserialize there instead — the flag just isn't set, and the node preloads again (the safe direction).

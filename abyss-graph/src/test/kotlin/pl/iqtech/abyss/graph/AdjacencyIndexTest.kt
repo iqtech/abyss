@@ -78,4 +78,22 @@ class AdjacencyIndexTest {
         assertEquals(1, one.size)
         assertEquals(1, counting.getAllSizes.size, "take(1) reads only the first window, not the rest")
     }
+
+    // TODO 1.39: the bulk preload write must merge into a shard, never replace it. A write-path Add that landed
+    // before it (shard 0, the loaded flag's home) must survive, and so must the flag.
+    @Test fun `addAll merges into existing shards and keeps the loaded flag`() = runBlocking {
+        fun inShard0() = generateSequence { UuidKeyAdapter.toNodeId(Uuid.random()) }.first { shardIndexOf(it, SHARDS) == 0 }
+        val writePath = AdjacencyEntry(inShard0(), null, EDGE_TAG)   // not in the bulk set: must survive
+        val dup = AdjacencyEntry(inShard0(), 2, EDGE_TAG)            // in both: must not double
+        index.markLoadedAsync(owner, AdjacencyDirection.OUT).asDeferred().await()
+        index.addAsync(owner, AdjacencyDirection.OUT, writePath).asDeferred().await()
+        index.addAsync(owner, AdjacencyDirection.OUT, dup).asDeferred().await()
+
+        val bulk = listOf(AdjacencyEntry(inShard0(), 4, EDGE_TAG), dup) +
+            (1..5).map { AdjacencyEntry(UuidKeyAdapter.toNodeId(Uuid.random()), null, EDGE_TAG) }
+        index.addAllAsync(owner, AdjacencyDirection.OUT, bulk).asDeferred().await()
+
+        assertEquals(8, index.count(owner, AdjacencyDirection.OUT), "2 write-path + 7 bulk, 1 shared; null = flag lost")
+        assertEquals(bulk.toSet() + writePath, index.read(owner, AdjacencyDirection.OUT).toList().toSet())
+    }
 }

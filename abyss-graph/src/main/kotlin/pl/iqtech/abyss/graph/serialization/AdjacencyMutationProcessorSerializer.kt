@@ -3,6 +3,7 @@ package pl.iqtech.abyss.graph.serialization
 import com.hazelcast.nio.serialization.compact.CompactReader
 import com.hazelcast.nio.serialization.compact.CompactSerializer
 import com.hazelcast.nio.serialization.compact.CompactWriter
+import pl.iqtech.abyss.graph.AdjacencyBulkAddProcessor
 import pl.iqtech.abyss.graph.AdjacencyEntry
 import pl.iqtech.abyss.graph.AdjacencyLifecycle
 import pl.iqtech.abyss.graph.AdjacencyLifecycleProcessor
@@ -49,6 +50,14 @@ class AdjacencyMutationProcessorSerializer : CompactSerializer<AdjacencyMutation
         const val KIND_ADD: Byte = 0
         const val KIND_REMOVE: Byte = 1
     }
+}
+
+class AdjacencyBulkAddProcessorSerializer : CompactSerializer<AdjacencyBulkAddProcessor> {
+    override fun getTypeName() = "AdjacencyBulkAddProcessor"
+    override fun getCompactClass() = AdjacencyBulkAddProcessor::class.java
+    override fun write(writer: CompactWriter, obj: AdjacencyBulkAddProcessor) = writer.writeArrayOfCompact("entries", obj.entries.toTypedArray())
+    override fun read(reader: CompactReader) =
+        AdjacencyBulkAddProcessor((reader.readArrayOfCompact("entries", AdjacencyEntry::class.java) ?: emptyArray()).toSet())
 }
 
 class AdjacencyLifecycleProcessorSerializer : CompactSerializer<AdjacencyLifecycleProcessor> {

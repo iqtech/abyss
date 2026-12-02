@@ -632,6 +632,20 @@
   the two noisiest): no measurable change; store-backed miss paths (`AdjacencyPreload`, `NodeBatchLoad`) at
   0.94–1.07x, paired-round deltas split both ways. Commit throughput has no suite and was not measured.
 
+- **✅ 1.39 Cold-cache adjacency preload is O(degree²): per-entry shard rewrite**
+  `preloadOut/In` await one `addAsync` per edge; each rewrites its whole shard on the partition thread.
+  ops' ~107k-edge anchor takes ~25 min cold (store query 0.4 s) and blocks ops resync PAUSE. Index-level
+  probe: 32k → 64k entries = 17.5 s → 68.4 s (3.9×). Plus a sequential blocking `edgesMap.putIfAbsent` per
+  edge. Issue + plan: `ai/flow/7. Done/cold-preload-quadratic-shard-rewrite/`.
+
+  Done 2026-12-02. `AdjacencyIndex.addAllAsync`: one `submitToKey` per non-empty shard with the new
+  `AdjacencyBulkAddProcessor` (own Compact type; merges, keeps `loaded`), all in flight, then the mark.
+  `edgesMap.putIfAbsent` fans out on `Dispatchers.IO` (IMap 5.6 has no `putIfAbsentAsync`; `putAll` would
+  overwrite newer values). Cold warm through the worker (`-Pperf`): 10k edges 3241 → 445 ms, 40k 29760 →
+  1302 ms; t(40k)/t(10k) 9.2 → 2.9, guarded < 6. Merge guard in `AdjacencyIndexTest` red under
+  replace-not-merge and under flag-drop. `AdjacencyLoadedFlagTest` op count now distinct shards + 1 mark.
+  Full suite 414/414. Ops-cluster effect not measured here.
+
 ## 2. Medium
 
 - **➡️ 2.1 Single Hazelcast node**

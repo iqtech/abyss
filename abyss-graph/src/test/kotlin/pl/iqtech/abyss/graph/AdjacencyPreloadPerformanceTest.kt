@@ -18,6 +18,7 @@ import pl.iqtech.abyss.store.api.UuidKeyAdapter
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.measureTime
 import kotlin.uuid.Uuid
@@ -109,11 +110,11 @@ class AdjacencyPreloadPerformanceTest {
     // A hub whose out-edges carry neighborType (Solution 1: type rides the edge scan). Cold warming
     // must resolve every neighbor's tag from that string, not a per-neighbor loadNode. Baseline before
     // the fix: loadNodeCalls == HUB_EDGES.
-    private fun hub(danglingCount: Int = 0): Triple<HubFakeStore, Uuid, Int> {
+    private fun hub(danglingCount: Int = 0, edges: Int = HUB_EDGES): Triple<HubFakeStore, Uuid, Int> {
         val hub = Uuid.random()
-        val out = ArrayList<StoredEdge>(HUB_EDGES)
+        val out = ArrayList<StoredEdge>(edges)
         val nodesById = HashMap<NodeId, NodeLike<*>>()
-        repeat(HUB_EDGES) { i ->
+        repeat(edges) { i ->
             val to = Uuid.random()
             val toNid = huid.toNodeId(to)
             nodesById[toNid] = TestNode(id = to, name = "n$i")
@@ -121,7 +122,27 @@ class AdjacencyPreloadPerformanceTest {
             val neighborType = if (i < danglingCount) null else "test_node"
             out += StoredEdge(huid.toNodeId(hub), toNid, TestEdge(fromId = hub, toId = to, label = "e$i"), null, neighborType)
         }
-        return Triple(HubFakeStore(LATENCY_MS, out, nodesById), hub, HUB_EDGES)
+        return Triple(HubFakeStore(LATENCY_MS, out, nodesById), hub, edges)
+    }
+
+    // TODO 1.39: a cold warm wrote one entry at a time, each rewriting its whole shard — O(degree²). The
+    // ratio is machine-independent: 4x the edges must cost ~4x (linear), not ~16x (quadratic).
+    private fun coldWarmMs(edges: Int): Long {
+        val (store, hubId, n) = hub(edges = edges)
+        val g = AbyssGraphSchema(UuidKeyAdapter, graphTestHz, "adj-scale-nodes", "adj-scale-edges", persistentStore = store, module = graphTestModule)
+        val elapsed = measureTime { assertEquals(n, runBlocking { g.outEdges(hubId).toList() }.size) }
+        clear("adj-scale")
+        return elapsed.inWholeMilliseconds
+    }
+
+    @Test fun `cold warm of a supernode scales linearly with its degree`() {
+        if (System.getProperty("perf") == null) return
+        coldWarmMs(2_000) // JIT warm-up
+        val small = coldWarmMs(10_000)
+        val large = coldWarmMs(40_000)
+        val ratio = large.toDouble() / maxOf(small, 1)
+        println("\ncold warm: 10k edges ${small}ms, 40k edges ${large}ms, ratio ${"%.1f".format(ratio)} (linear ~4, quadratic ~16)")
+        assertTrue(ratio < 6, "cold warm must scale linearly with degree; 4x edges cost ${"%.1f".format(ratio)}x")
     }
 
     @Test fun `cold hub warm resolves neighbor tags from the edge scan- zero loadNode`() {

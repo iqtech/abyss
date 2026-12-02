@@ -43,6 +43,7 @@ import pl.iqtech.abyss.store.api.AbyssStoreTransactionLike
 import pl.iqtech.abyss.store.api.EdgeConstraint
 import pl.iqtech.abyss.store.api.EdgeLike
 import pl.iqtech.abyss.store.api.NodeId
+import pl.iqtech.abyss.store.api.StoredEdge
 import pl.iqtech.abyss.store.api.NodeLike
 import pl.iqtech.abyss.store.api.NodeVersion
 import java.util.concurrent.CompletionStage
@@ -418,14 +419,11 @@ internal class AbyssSchemaWorker(
     private suspend fun preloadOut(nid: NodeId) = withContext(Dispatchers.IO) {
         val store = persistentStore ?: return@withContext
         val loaded = store.loadEdges(nid).getOrElse { it.unavailable() }
-        loaded.forEach { e ->
-            val type = edgeType(e.edge)
-            edgesMap.putIfAbsent(edgeKey(e.fromId, e.toId, type), e.edge)
-            // Neighbor tag rides the edge scan (StoredEdge.neighborType) — no per-neighbor node read.
-            // Null (dangling / store can't resolve) leaves the tag null; typed traversal fetch-falls-back.
-            val toTag = e.neighborType?.let { tagRegistry.nodeTagOf(it) }
-            adjacency.addAsync(e.fromId, AdjacencyDirection.OUT, AdjacencyEntry(e.toId, toTag, e.edge::class.typeTag())).asDeferred().await()
-        }
+        cacheEdgeValues(loaded)
+        // Neighbor tag rides the edge scan (StoredEdge.neighborType) — no per-neighbor node read.
+        // Null (dangling / store can't resolve) leaves the tag null; typed traversal fetch-falls-back.
+        val entries = loaded.map { e -> AdjacencyEntry(e.toId, e.neighborType?.let { tagRegistry.nodeTagOf(it) }, e.edge::class.typeTag()) }
+        adjacency.addAllAsync(nid, AdjacencyDirection.OUT, entries).asDeferred().await()
         adjacency.markLoadedAsync(nid, AdjacencyDirection.OUT).asDeferred().await()
         // Ephemeral edges are store-only (TODO 1.27): not cached, not indexed — traversal reaches them
         // via includeEphemeral, which reads ephemeralStore directly. Nothing to warm here.
@@ -435,14 +433,18 @@ internal class AbyssSchemaWorker(
     private suspend fun preloadIn(nid: NodeId) = withContext(Dispatchers.IO) {
         val store = persistentStore ?: return@withContext
         val loaded = store.loadInEdges(nid).getOrElse { it.unavailable() }
-        loaded.forEach { e ->
-            val type = edgeType(e.edge)
-            edgesMap.putIfAbsent(edgeKey(e.fromId, e.toId, type), e.edge)
-            // Neighbor (the from-node) tag rides the loadInEdges scan; see preloadOut.
-            val fromTag = e.neighborType?.let { tagRegistry.nodeTagOf(it) }
-            adjacency.addAsync(e.toId, AdjacencyDirection.IN, AdjacencyEntry(e.fromId, fromTag, e.edge::class.typeTag())).asDeferred().await()
-        }
+        cacheEdgeValues(loaded)
+        // Neighbor (the from-node) tag rides the loadInEdges scan; see preloadOut.
+        val entries = loaded.map { e -> AdjacencyEntry(e.fromId, e.neighborType?.let { tagRegistry.nodeTagOf(it) }, e.edge::class.typeTag()) }
+        adjacency.addAllAsync(nid, AdjacencyDirection.IN, entries).asDeferred().await()
         adjacency.markLoadedAsync(nid, AdjacencyDirection.IN).asDeferred().await()
+    }
+
+    // putIfAbsent, not putAll: a newer value cached concurrently must not be overwritten by this scan's.
+    // ponytail: IMap 5.6 has no putIfAbsentAsync, so blocking calls fan out on Dispatchers.IO (64 threads cap
+    // the in-flight count). A put-if-absent EntryProcessor goes non-blocking if the IO pool becomes the limit.
+    private suspend fun cacheEdgeValues(loaded: List<StoredEdge>) = withContext(Dispatchers.IO) {
+        loaded.map { e -> async { edgesMap.putIfAbsent(edgeKey(e.fromId, e.toId, edgeType(e.edge)), e.edge) } }.awaitAll()
     }
 
     // --- Commit pipelines ---------------------------------------------------------------------------

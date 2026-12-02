@@ -19,6 +19,8 @@ internal interface AdjacencyIndex {
      * existing write model.
      */
     fun addAsync(owner: NodeId, direction: AdjacencyDirection, entry: AdjacencyEntry): CompletionStage<*>
+    /** Bulk [addAsync] for cold preload (TODO 1.39): merges, so concurrent write-path adds survive. */
+    fun addAllAsync(owner: NodeId, direction: AdjacencyDirection, entries: Collection<AdjacencyEntry>): CompletionStage<*>
     fun removeAsync(owner: NodeId, direction: AdjacencyDirection, neighborId: NodeId, edgeTypeTag: Short): CompletionStage<*>
 
     /**

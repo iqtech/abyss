@@ -128,17 +128,22 @@ class AdjacencyLoadedFlagTest {
     // The flag rides the read's own getAll: a warm store-backed hop is still ONE adjacency op; a cold preload pays
     // one extra submitToKey (the mark). Measured pre/post on this shape: cold-in adjacency getAll=2 submitToKey 10 → 11,
     // warm-in getAll=1 both; cold-out getAll=3 both, warm-out getAll=1 both.
+    // Since 1.39 the preload writes once per distinct shard (not once per entry), so the adds count is the
+    // number of shards the 10 neighbors hash to, plus the mark.
     @Test fun `flag costs no warm-read op, one mark per cold preload`() = runBlocking {
         val maps = listOf("pip8-nodes", "pip8-edges", "pip8-edges-adjacency")
         maps.forEach { graphTestHz.getMap<Any, Any>(it).clear() }
         val counter = MapOpCounter(graphTestHz)
-        val g = AbyssGraphSchema(UuidKeyAdapter, counter.hz, "pip8-nodes", "pip8-edges", persistentStore = PartialProbeStore(), module = graphTestModule)
+        val store = PartialProbeStore()
+        val g = AbyssGraphSchema(UuidKeyAdapter, counter.hz, "pip8-nodes", "pip8-edges", persistentStore = store, module = graphTestModule)
         val hub = Uuid.random()
         check(g.transaction(checkIntegrity = false) { (1..10).forEach { addEdge(TestEdge(fromId = Uuid.random(), toId = hub, label = "e$it")) } }.isRight())
         maps.forEach { graphTestHz.getMap<Any, Any>(it).clear() }
         counter.reset()
         assertEquals(10, g.inEdges(hub).toList().size)
-        assertEquals(mapOf("getAll" to 2L, "getAll.returned" to 10L, "submitToKey" to 11L), counter.snapshot()["pip8-edges-adjacency"])
+        // Shards from the NodeIds the worker actually wrote (the store's), not a re-encoding of the Uuids.
+        val shardWrites = store.edges.map { shardIndexOf(it.fromId, 16) }.distinct().size.toLong()
+        assertEquals(mapOf("getAll" to 2L, "getAll.returned" to 10L, "submitToKey" to shardWrites + 1), counter.snapshot()["pip8-edges-adjacency"])
         counter.reset()
         assertEquals(10, g.inEdges(hub).toList().size)
         assertEquals(mapOf("getAll" to 1L, "getAll.returned" to 10L), counter.snapshot()["pip8-edges-adjacency"])

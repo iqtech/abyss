@@ -35,4 +35,14 @@ class AdjacencyMutationProcessorSerdeTest {
         val entry = roundtrip(AdjacencyMutation.Add(AdjacencyEntry(neighbor, nodeTypeTag = 3, edgeTypeTag = 7)))
         assertEquals(3.toShort(), entry.nodeTypeTag)
     }
+
+    @Test fun `BulkAdd round-trips every entry, null and present tags alike`() {
+        val entries = setOf(
+            AdjacencyEntry(huid.toNodeId(Uuid.random()), nodeTypeTag = null, edgeTypeTag = 7),
+            AdjacencyEntry(huid.toNodeId(Uuid.random()), nodeTypeTag = 3, edgeTypeTag = 7),
+            AdjacencyEntry(huid.toNodeId(Uuid.random()), nodeTypeTag = 5, edgeTypeTag = 9),
+        )
+        val back = ss.toObject<AdjacencyBulkAddProcessor>(ss.toData<Data>(AdjacencyBulkAddProcessor(entries)))
+        assertEquals(entries, back.entries)
+    }
 }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import pl.iqtech.abyss.store.api.NodeId
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 
 /**
@@ -40,6 +41,15 @@ internal class ShardedAdjacencyIndex(
 
     override fun addAsync(owner: NodeId, direction: AdjacencyDirection, entry: AdjacencyEntry): CompletionStage<*> =
         adjacencyMap.submitToKey(mutationKey(owner, direction, entry.neighborId), AdjacencyMutationProcessor(AdjacencyMutation.Add(entry)))
+
+    // One merge write per non-empty shard, all in flight at once: O(degree), where per-entry adds were O(degree²).
+    override fun addAllAsync(owner: NodeId, direction: AdjacencyDirection, entries: Collection<AdjacencyEntry>): CompletionStage<*> {
+        val pk = partitionKeyOf(owner)
+        val writes = entries.groupBy { shardIndexOf(it.neighborId, shardCount) }.map { (shard, group) ->
+            adjacencyMap.submitToKey(AdjacencyKey(owner, packShard(direction, shard), pk), AdjacencyBulkAddProcessor(group.toSet())).toCompletableFuture()
+        }
+        return CompletableFuture.allOf(*writes.toTypedArray())
+    }
 
     override fun removeAsync(owner: NodeId, direction: AdjacencyDirection, neighborId: NodeId, edgeTypeTag: Short): CompletionStage<*> =
         adjacencyMap.submitToKey(mutationKey(owner, direction, neighborId), AdjacencyMutationProcessor(AdjacencyMutation.Remove(neighborId, edgeTypeTag)))
