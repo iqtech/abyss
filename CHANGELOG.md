@@ -1,3 +1,8 @@
+## [0.37.3] - 2026-12-02
+
+- Cold-cache adjacency preload is linear in degree, no longer quadratic: one merge write per shard (new `AdjacencyBulkAddProcessor` Compact type) instead of one shard rewrite per edge, and the edge-cache `putIfAbsent` calls run concurrently. 107k-edge cold warm 215 s → 3.7 s on one embedded member (`docs/performance.md`)
+- BFS `paths()` emits each natural terminal once: no more shorter incomplete paths or duplicates (481 of 36,000 oracle fuzz cases → 0)
+
 ## [0.37.2] - 2026-11-19
 
 - New typed chain walk `walkOut<E>(maxLength, includeEphemeral)` / `walkIn<E>(maxLength)` (raw: `walkChain(edgeType, direction, ...)`): streams a degree-1 chain from one origin, 1.01 map ops/link vs `paths()` 3.00, no edge-value reads; a fork or cycle throws `IllegalStateException` after every node before it has been emitted

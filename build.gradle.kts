@@ -6,7 +6,7 @@ plugins {
 
 allprojects {
     group   = "pl.iqtech.abyss"
-    version = "0.37.2"
+    version = "0.37.3"
 }
 
 subprojects {
