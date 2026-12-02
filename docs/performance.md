@@ -101,6 +101,32 @@ N concurrent callers, 200 operations each, ops/sec.
 | 16 | 16,666 (16,243–16,753) | 12,167 (11,594–15,311) | 1,567 (1,422–1,802) |
 | 32 | 18,338 (17,679–18,934) | 14,746 (14,285–16,452) | 1,650 (1,571–2,034) |
 
+## Cold-cache supernode preload (TODO 1.39)
+
+Measured 2026-12-02, same machine, JVM and topology as above, at `307d724` (fix) and `0733007` (its parent).
+One cold `outEdges` on a node with 107,000 out-edges (the shape of ops' `alarms:active` anchor), through the
+worker, against a store that answers instantly; the call asserts all 107,000 edges come back. 3 runs each,
+each in its own Gradle invocation.
+
+| | `0733007` (pre-fix) | `307d724` (fix) | Speed-up |
+|---|---|---|---|
+| Cold warm, 107k out-edges (ms) | 215,377 (202,998–217,871) | 3,737 (3,635–4,210) | 57.6× |
+
+Before the fix, the preload added one index entry per call, and each call rewrote its whole shard: about
+N²/32 entry copies for degree N. The fix writes each shard once, merging into what is there.
+
+One member hides round trips (see above), and on a real cluster they dominate. Counted from the code, not
+measured, for N = 107k:
+
+| Sequential waits per cold warm | Pre-fix | Fix |
+|---|---|---|
+| Adjacency index writes | N, each on a growing shard | 16 shard writes, in flight together |
+| `edgesMap.putIfAbsent` | N, one at a time | N, at most 64 in flight (≈ N/64) |
+| Total | ≈ 214,000 | ≈ 1,700 |
+
+In ops, the pre-fix cold warm took ~25 min against a 0.4 s store query. No post-fix measurement on that
+cluster exists yet; at 1–5 ms per round trip the model puts it at roughly 6–12 s.
+
 ## Changes since the previous edition
 
 The previous edition was measured at `c0a80b9` (2026-09-17). To separate code changes from machine drift,
@@ -162,6 +188,16 @@ corrected suites.
 ./gradlew :abyss-graph:test --tests "pl.iqtech.abyss.graph.SerdeRoundtripPerformanceTest" -Pperf
 ./gradlew :abyss-graph:test --tests "pl.iqtech.abyss.graph.AstronomyConcurrencyPerformanceTest" -Pperf
 ./gradlew :abyss-graph:test --tests "pl.iqtech.abyss.graph.LongSchemaConcurrencyPerformanceTest" -Pperf
+./gradlew :abyss-graph:test --tests "pl.iqtech.abyss.graph.ColdPreloadPerformanceTest" -Pperf
+```
+
+`ColdPreloadPerformanceTest` uses only public API, so the pre-fix column reproduces against the parent's
+sources. `git checkout <commit> -- <path>` overlays and never removes files, so the suite stays in place:
+
+```
+git checkout 0733007 -- abyss-graph/src
+./gradlew :abyss-graph:test --tests "pl.iqtech.abyss.graph.ColdPreloadPerformanceTest" -Pperf
+git checkout HEAD -- abyss-graph/src
 ```
 
 Output is printed to the test's standard out; with Gradle's default logging it lands in
