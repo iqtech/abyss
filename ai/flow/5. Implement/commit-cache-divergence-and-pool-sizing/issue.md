@@ -92,8 +92,11 @@ Two smaller issues in the same code:
 Give the store a private dispatcher, `Dispatchers.IO.limitedParallelism(ysqlMaxPoolSize)`, sized
 internally, with no new parameter on `create`. A `limitedParallelism` view of IO isn't bounded by IO's
 64-thread cap (kotlinx.coroutines docs; confirm on the pinned version before relying on it). That
-keeps the thread budget equal to the connection budget. Apply the same treatment to
-`YugabyteEphemeralStore` if its YCQL calls show the same pressure.
+keeps the thread budget equal to the connection budget.
+- `YugabyteEphemeralStore` (YCQL), parked: the DataStax driver multiplexes many requests over each
+  connection, so there's no pool size to match. The right fix there is `executeAsync(...).await()`,
+  which holds no thread at all, not another view. (Elasticity was later confirmed in the 1.9.0 source,
+  `jvmMain/Dispatchers.kt:33-61`.)
 - Backoff holding the connection: parked until the load test shows it matters.
 - `connectionTimeout`: covered by the hook in #4.
 

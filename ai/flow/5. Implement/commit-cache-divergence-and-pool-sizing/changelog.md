@@ -23,3 +23,21 @@
   (settle only the first stage) red R3, plus R4 by timing (fault fired after the assertion); D (repair in
   cache-only) red R6 only. Fakes moved to TestStores.kt. Full build green: abyss-graph 429,
   abyss-store-yugabyte 110, 0 failed.
+- 2026-12-03: phase #3 implemented. YugabytePersistentStore: io = Dispatchers.IO.limitedParallelism(poolSize),
+  poolSize resolved via unwrap(HikariDataSource), else 64; all 12 JDBC sites moved onto it.
+  T1 red before the fix: all 12 entry points timed out under a saturated shared IO. First probe version hung:
+  a caller queued behind a saturated IO can't be cancelled out of withContext (it waits for its body), so
+  T1 awaits each call through a separate async.
+  M1 (pool 20, 128 writers, 2000 commits, median of 5; 3 runs each before/after):
+  (a) quiet 2892/2807/2872 -> 2610/2924/2821 commits/s (within spread), p50 31-33 -> 43-46 ms,
+  p99 127-128 -> 61-66 ms. (b) contended 2861/2741/2858 -> 2397/2448/2446 commits/s (-14%),
+  p99 86-93 -> 62-66 ms.
+  Cause of (b), measured: the background IO load ran 2098 it/s before vs 12447 after (ceiling 12800).
+  Before the fix, JDBC callers blocked in Hikari held IO slots and starved the Hazelcast stand-in to 16%
+  of its demand. The commit drop is that neighbour running again on the same CPU.
+  Refuted: dispatcher width 2x pool (contended ~2465, p99 106 ms), so width stays = pool.
+  (c) pool 100: peak active connections 64 -> 100 (IO cap gone); 92 -> 96 commits/s of 50 nodes, so the
+  single-node container, not connections, limits throughput.
+  Mutations: loadNode / transaction / scanEdgeIds launch / scanNodesOfType flowOn back on Dispatchers.IO
+  each turn only their own T1 entry red; a cast instead of unwrap turns E red (64, not 7).
+  Full build green: abyss-graph 429, abyss-store-yugabyte 114, 0 failed.

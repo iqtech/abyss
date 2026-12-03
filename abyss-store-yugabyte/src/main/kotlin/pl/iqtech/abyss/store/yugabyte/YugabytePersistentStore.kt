@@ -83,6 +83,17 @@ class YugabytePersistentStore(
 
     private val log = LoggerFactory.getLogger(YugabytePersistentStore::class.java)
 
+    // Issue commit-cache-divergence-and-pool-sizing #3: every JDBC call runs on this dispatcher, never on the
+    // shared Dispatchers.IO. One thread per pooled connection: a caller waiting for a connection waits suspended
+    // in this queue (no thread held, still cancellable) instead of blocking an IO thread inside Hikari's
+    // getConnection, and other blocking work on Dispatchers.IO (Hazelcast) no longer competes with JDBC for IO's
+    // 64 threads. A limitedParallelism view of Dispatchers.IO is not capped by IO's own limit (kotlinx-coroutines
+    // Dispatchers.IO "elasticity"), so a pool above 64 is actually used.
+    // unwrap, not a cast: a wrapping DataSource (a metrics proxy) still resolves to the Hikari pool.
+    // ponytail: a foreign DataSource gets 64, today's effective cap; add a constructor parameter when one needs more.
+    internal val poolSize: Int = runCatching { ysql.unwrap(HikariDataSource::class.java).maximumPoolSize }.getOrDefault(64)
+    private val io = Dispatchers.IO.limitedParallelism(poolSize)
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -129,7 +140,7 @@ class YugabytePersistentStore(
 
     override suspend fun loadNode(id: NodeId): Either<AbyssError, Pair<NodeLike<*>?, kotlin.time.Duration?>> =
         Either.catch {
-            withContext(Dispatchers.IO) { queryNodeYsql(id)?.let { it to null } ?: (null to null) }
+            withContext(io) { queryNodeYsql(id)?.let { it to null } ?: (null to null) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     // Multi-key point read (TODO 2.30). Verified against the live container (YB 2025.1.0.1,
@@ -140,29 +151,29 @@ class YugabytePersistentStore(
     // same contract as loadNode above.
     override suspend fun loadNodes(ids: Collection<NodeId>): Either<AbyssError, Map<NodeId, Pair<NodeLike<*>?, kotlin.time.Duration?>>> =
         Either.catch {
-            if (ids.isEmpty()) emptyMap() else withContext(Dispatchers.IO) { queryNodesYsql(ids) }
+            if (ids.isEmpty()) emptyMap() else withContext(io) { queryNodesYsql(ids) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun loadEdge(fromId: NodeId, toId: NodeId, type: String): Either<AbyssError, Pair<EdgeLike<*, *>?, kotlin.time.Duration?>> =
         Either.catch {
-            withContext(Dispatchers.IO) { queryEdgeYsql(fromId, toId, type)?.let { it to null } ?: (null to null) }
+            withContext(io) { queryEdgeYsql(fromId, toId, type)?.let { it to null } ?: (null to null) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun loadEdges(fromId: NodeId): Either<AbyssError, List<StoredEdge>> =
         Either.catch {
-            withContext(Dispatchers.IO) { queryEdgesYsql("from_id", fromId, "to_id").map { (to, edge, toType) -> StoredEdge(fromId, to, edge, null, toType) } }
+            withContext(io) { queryEdgesYsql("from_id", fromId, "to_id").map { (to, edge, toType) -> StoredEdge(fromId, to, edge, null, toType) } }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun loadInEdges(toId: NodeId): Either<AbyssError, List<StoredEdge>> =
         Either.catch {
-            withContext(Dispatchers.IO) { queryEdgesYsql("to_id", toId, "from_id").map { (from, edge, fromType) -> StoredEdge(from, toId, edge, null, fromType) } }
+            withContext(io) { queryEdgesYsql("to_id", toId, "from_id").map { (from, edge, fromType) -> StoredEdge(from, toId, edge, null, fromType) } }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun transaction(block: suspend AbyssStoreTransactionLike.() -> Unit): Either<AbyssError, Unit> =
         Either.catch {
             val tx = PersistentTransaction()
             tx.block()
-            if (tx.ops.isNotEmpty()) withContext(Dispatchers.IO) { commitYsql(tx.ops) }
+            if (tx.ops.isNotEmpty()) withContext(io) { commitYsql(tx.ops) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     // Bulk-load path, independent of transaction()/commitYsql: commits ops in chunks of `batchSize`,
@@ -176,7 +187,7 @@ class YugabytePersistentStore(
         Either.catch {
             val tx = PersistentTransaction()
             tx.block()
-            if (tx.ops.isNotEmpty()) withContext(Dispatchers.IO) { commitYsqlBatched(tx.ops, batchSize) }
+            if (tx.ops.isNotEmpty()) withContext(io) { commitYsqlBatched(tx.ops, batchSize) }
         }.mapLeft { e ->
             if (e is PartialBatchFailure) AbyssError.BatchPartiallyCommitted(e.committedOps, e.original)
             else AbyssError.Unexpected(e)
@@ -193,7 +204,7 @@ class YugabytePersistentStore(
     // EXPLAIN ANALYZE), so pretending otherwise would just re-scan the same match N times.
     override fun scanNodeIds(tag: String?, parallelism: Int): Flow<NodeId> = channelFlow {
         if (tag != null) {
-            launch(Dispatchers.IO) {
+            launch(io) {
                 ysql.connection.use { conn ->
                     conn.prepareStatement("SELECT id FROM $ysqlSchema.nodes WHERE tags @> ?").use { stmt ->
                         stmt.setArray(1, conn.createArrayOf("text", arrayOf(tag)))
@@ -205,7 +216,7 @@ class YugabytePersistentStore(
             return@channelFlow
         }
         hashCodeRanges(parallelism).forEach { (lo, hi) ->
-            launch(Dispatchers.IO) {
+            launch(io) {
                 ysql.connection.use { conn ->
                     conn.prepareStatement(
                         "SELECT id FROM $ysqlSchema.nodes WHERE yb_hash_code(id) BETWEEN ? AND ?"
@@ -222,7 +233,7 @@ class YugabytePersistentStore(
 
     override fun scanEdgeIds(parallelism: Int): Flow<Pair<NodeId, NodeId>> = channelFlow {
         hashCodeRanges(parallelism).forEach { (lo, hi) ->
-            launch(Dispatchers.IO) {
+            launch(io) {
                 ysql.connection.use { conn ->
                     conn.prepareStatement(
                         "SELECT from_id, to_id FROM $ysqlSchema.edges WHERE yb_hash_code(from_id) BETWEEN ? AND ?"
@@ -258,7 +269,7 @@ class YugabytePersistentStore(
                 runCatching { conn.rollback() }
             }
         }
-    }.flowOn(Dispatchers.IO))
+    }.flowOn(io))
 
     // nodes-history phase E. One tablet (node_id HASH), a range on the version ASC key: no sort, no
     // index (EXPLAIN verified on the dev YB). Streamed like scanNodesOfType: pgjdbc only uses a cursor with
@@ -289,7 +300,7 @@ class YugabytePersistentStore(
                     runCatching { conn.rollback() }
                 }
             }
-        }.flowOn(Dispatchers.IO))
+        }.flowOn(io))
     }
 
     // yb_hash_code() is bounded 0..65535 (proven in YsqlPartitionScanFeasibilityTest); splits it into
