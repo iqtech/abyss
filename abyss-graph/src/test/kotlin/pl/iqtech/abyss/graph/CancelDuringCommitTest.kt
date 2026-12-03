@@ -38,68 +38,6 @@ import kotlin.uuid.Uuid
 // withContext(Dispatchers.IO): cancellation can't interrupt it, so it lands, and withContext then drops the
 // result for a cancelled caller. Without the fix the cache update is skipped and the cache diverges from the store.
 
-// Arms a latch so that exactly one commit blocks mid-flight; setup commits pass straight through.
-private class CommitGate {
-    @Volatile var armed = false
-    val started = CompletableDeferred<Unit>()
-    val release = CountDownLatch(1)
-    fun pass() { if (armed) { started.complete(Unit); release.await() } }
-}
-
-// Same shape as YugabytePersistentStore.transaction: Either.catch { withContext(IO) { blocking commit } }.
-// The default batchTransaction delegates here, so this also covers the batch path.
-private class BlockingCommitStore : AbyssStoreLike {
-    val gate = CommitGate()
-    val nodes = ConcurrentHashMap<NodeId, NodeLike<*>>()
-    val edges = CopyOnWriteArrayList<StoredEdge>()
-    override suspend fun loadNode(id: NodeId): Either<AbyssError, Pair<NodeLike<*>?, Duration?>> = Either.Right(nodes[id] to null)
-    override suspend fun loadNodes(ids: Collection<NodeId>): Either<AbyssError, Map<NodeId, Pair<NodeLike<*>?, Duration?>>> =
-        Either.Right(ids.mapNotNull { id -> nodes[id]?.let { id to (it to null) } }.toMap())
-    override suspend fun loadEdge(fromId: NodeId, toId: NodeId, type: String): Either<AbyssError, Pair<EdgeLike<*, *>?, Duration?>> =
-        Either.Right(edges.find { it.fromId == fromId && it.toId == toId }?.let { it.edge to null } ?: (null to null))
-    override suspend fun loadEdges(fromId: NodeId): Either<AbyssError, List<StoredEdge>> = Either.Right(edges.filter { it.fromId == fromId })
-    override suspend fun loadInEdges(toId: NodeId): Either<AbyssError, List<StoredEdge>> = Either.Right(edges.filter { it.toId == toId })
-    override suspend fun transaction(block: suspend AbyssStoreTransactionLike.() -> Unit): Either<AbyssError, Unit> =
-        Either.catch {
-            val pending = mutableListOf<() -> Unit>()
-            block(object : AbyssStoreTransactionLike {
-                override fun saveNode(id: NodeId, node: NodeLike<*>, tags: Set<String>) { pending += { nodes[id] = node } }
-                override fun saveEdge(fromId: NodeId, toId: NodeId, edge: EdgeLike<*, *>, tags: Set<String>) {
-                    pending += { edges.removeIf { it.fromId == fromId && it.toId == toId }; edges += StoredEdge(fromId, toId, edge, null, "test_node") }
-                }
-                override fun deleteNode(id: NodeId) { pending += { nodes.remove(id) } }
-                override fun deleteEdge(fromId: NodeId, toId: NodeId, type: String) { pending += { edges.removeIf { it.fromId == fromId && it.toId == toId } } }
-            })
-            withContext(Dispatchers.IO) {
-                gate.pass()
-                pending.forEach { it() } // the commit lands
-            }
-        }.mapLeft { AbyssError.Unexpected(it) }
-}
-
-// Same shape as YugabyteEphemeralStore / HazelcastEphemeralStore.transaction.
-private class BlockingCommitEphemeralStore : AbyssEphemeralStoreLike {
-    val gate = CommitGate()
-    val nodes = ConcurrentHashMap<NodeId, NodeLike<*>>()
-    override suspend fun loadNode(id: NodeId): Either<AbyssError, Pair<NodeLike<*>?, Duration?>> = Either.Right(nodes[id] to null)
-    override suspend fun loadEdge(fromId: NodeId, toId: NodeId, type: String): Either<AbyssError, Pair<EdgeLike<*, *>?, Duration?>> = Either.Right(null to null)
-    override suspend fun loadEdges(fromId: NodeId): Either<AbyssError, List<StoredEdge>> = Either.Right(emptyList())
-    override suspend fun transaction(block: suspend AbyssEphemeralStoreTransactionLike.() -> Unit): Either<AbyssError, Unit> =
-        Either.catch {
-            val pending = mutableListOf<() -> Unit>()
-            block(object : AbyssEphemeralStoreTransactionLike {
-                override fun saveNode(id: NodeId, node: NodeLike<*>, ttl: Duration, tags: Set<String>) { pending += { nodes[id] = node } }
-                override fun saveEdge(fromId: NodeId, toId: NodeId, edge: EdgeLike<*, *>, ttl: Duration, tags: Set<String>) {}
-                override fun deleteNode(id: NodeId) { pending += { nodes.remove(id) } }
-                override fun deleteEdge(fromId: NodeId, toId: NodeId, type: String) {}
-            })
-            withContext(Dispatchers.IO) {
-                gate.pass()
-                pending.forEach { it() }
-            }
-        }.mapLeft { AbyssError.Unexpected(it) }
-}
-
 class CancelDuringCommitTest {
     private val maps = listOf("cdc-nodes", "cdc-edges", "cdc-edges-adjacency")
     private val store = BlockingCommitStore()

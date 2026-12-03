@@ -66,7 +66,20 @@ Issue: `issue.md` (this folder), finding #2. Date: 2026-12-03, on 0.37.3 + phase
   - A drop on a supernode means the next read reloads its full degree from the store. Rare path.
 - **Out of scope:** the delete fanout to the other store (its own warn, unchanged), #3 and #4.
 
-## Open questions (answer before step 2)
+## Answers (2026-12-03)
+
+- **Q1: Left** (cane). The rule: any failed op that can't be repaired (a persistent-kind op with no
+  `persistentStore`) makes `populateCache` return `Left(AbyssError.Unexpected(cause))`, in all three
+  commit paths. A TTL `AddNode` is always repairable, because it falls back to the ephemeral store. In
+  fire-and-forget mode `populateCache` returns before the writes settle, so it can't return Left: the
+  failure is logged with `log.error`. That's a limit, and it gets a `ponytail:` comment.
+- **Q2: no seam needed** (spike, verified by execution). A throwing `MapInterceptor` on `graphTestHz`
+  fails all four paths: `setAsync` (boom-put), `removeAsync` (boom-remove), the `submitToKey` add
+  (boom-put) and `dropAsync` (boom-remove). Entry processors go through the interceptor. Interceptors see
+  only values, not keys, so the one-shot fault matches on value content (node name, adjacency entry
+  neighbor).
+
+## Open questions (as asked)
 
 - **Q1, cache-only mode.** With `persistentStore == null`, the cache write *is* the commit, and a failure
   today is a `log.warn` while `transaction` returns Right: silent data loss. My proposal: in that mode a

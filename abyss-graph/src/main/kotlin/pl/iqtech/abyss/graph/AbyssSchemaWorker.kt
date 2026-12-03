@@ -49,6 +49,7 @@ import pl.iqtech.abyss.store.api.NodeId
 import pl.iqtech.abyss.store.api.StoredEdge
 import pl.iqtech.abyss.store.api.NodeLike
 import pl.iqtech.abyss.store.api.NodeVersion
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
@@ -499,7 +500,7 @@ internal class AbyssSchemaWorker(
                     .onLeft { log.warn("Ephemeral delete fanout failed during transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
             }
 
-            populateCache(ops, nodeTags, "Cache update failed after store commit; cache may be stale")
+            populateCache(ops, nodeTags, "Cache update failed after store commit")?.let { return@withContext it.left() }
             log.debug("Transaction committed [{} op(s), nodes={}, edges={}]", ops.size, nodesMapName, edgesMapName)
             Unit.right()
         }
@@ -526,7 +527,7 @@ internal class AbyssSchemaWorker(
                 if (storeResult.isLeft()) {
                     val err = storeResult.leftOrNull()
                     val committed = (err as? AbyssError.BatchPartiallyCommitted)?.committedOps ?: 0
-                    if (committed > 0) populateCache(ops.take(committed), nodeTags, "Cache update failed after partial batch store commit; cache may be stale")
+                    if (committed > 0) populateCache(ops.take(committed), nodeTags, "Cache update failed after partial batch store commit")
                     log.error("Batch transaction failed partway; {} of {} op(s) committed and cache-synced before the failure [nodes={}, edges={}, error={}]", committed, ops.size, nodesMapName, edgesMapName, err, err?.cause())
                     return@withContext storeResult
                 }
@@ -537,7 +538,7 @@ internal class AbyssSchemaWorker(
                     .onLeft { log.warn("Ephemeral delete fanout failed during batch transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
             }
 
-            populateCache(ops, nodeTags, "Cache update failed after batch store commit; cache may be stale")
+            populateCache(ops, nodeTags, "Cache update failed after batch store commit")?.let { return@withContext it.left() }
             log.debug("Batch transaction committed [{} op(s), batchSize={}, nodes={}, edges={}]", ops.size, batchSize, nodesMapName, edgesMapName)
             Unit.right()
         }
@@ -565,7 +566,7 @@ internal class AbyssSchemaWorker(
                     .onLeft { log.warn("Persistent delete fanout failed during ephemeral commit; stale persistent data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
             }
 
-            populateCache(ops, nodeTags, "Cache update failed after ephemeral store commit; cache may be stale")
+            populateCache(ops, nodeTags, "Cache update failed after ephemeral store commit")?.let { return@withContext it.left() }
             log.debug("Ephemeral committed [{} op(s), nodes={}, edges={}]", ops.size, nodesMapName, edgesMapName)
             Unit.right()
         }
@@ -632,15 +633,54 @@ internal class AbyssSchemaWorker(
         is NodeOp.RemoveEdge -> deleteEdge(op.fromId, op.toId, op.type)
     }
 
-    private suspend fun populateCache(ops: List<NodeOp>, nodeTags: Map<NodeId, Short?>, warnMsg: String) {
-        val stages = ops.flatMap { applyToCacheAsync(it, nodeTags) }
-        if (asyncCachePopulation) {
-            // ponytail: fire-and-forget — no thread pinned during network wait
-            stages.forEach { it.exceptionally { ex -> log.warn(warnMsg, ex); null } }
-        } else {
-            Either.catch { stages.map { it.asDeferred() }.awaitAll() }
-                .fold(ifLeft = { log.warn(warnMsg, it) }, ifRight = {})
+    // Issue commit-cache-divergence-and-pool-sizing #2: a cache write that fails after the commit is repaired,
+    // not just logged. Each op's stages settle together (allOf waits for all of them, failed or not); a failed
+    // op's keys are evicted and its adjacency owners dropped (repairAsync), so reads fall back to the store and
+    // a dropped side preloads exactly. Returns the error to report when a failed op has no store to reload
+    // from (cache-only mode: the cache write IS the commit), else null.
+    // ponytail: fire-and-forget returns before anything settles, so there the repair runs on the callback and
+    // a cache-only failure can only be logged, not returned.
+    private suspend fun populateCache(ops: List<NodeOp>, nodeTags: Map<NodeId, Short?>, warnMsg: String): AbyssError? {
+        val settled = ops.map { op ->
+            val stages = applyToCacheAsync(op, nodeTags).map { it.toCompletableFuture() }
+            CompletableFuture.allOf(*stages.toTypedArray()).handle { _, ex -> ex }
         }
+        val outcome = CompletableFuture.allOf(*settled.toTypedArray()).thenCompose {
+            repairFailed(ops.zip(settled).mapNotNull { (op, f) -> f.join()?.let { op to it } }, warnMsg)
+        }
+        if (!asyncCachePopulation) return outcome.asDeferred().await()
+        outcome.whenComplete { err, ex ->
+            if (err != null) log.error("Cache-only write failed under asyncCachePopulation; data lost, cannot be reported [nodes={}, edges={}]", nodesMapName, edgesMapName, err.cause())
+            if (ex != null) log.error("Cache repair pipeline failed [nodes={}, edges={}]", nodesMapName, edgesMapName, ex)
+        }
+        return null
+    }
+
+    // A failed op is repairable when a store holds what the cache should show: any op with a persistent store,
+    // and a TTL node (loadAndCacheNode falls back to the ephemeral store) in any mode.
+    // ponytail: known limits. (1) Hazelcast itself down: the repair fails too and is only logged. (2) A preload
+    // of the same owner/direction that read the store before the commit and lands after the drop marks the
+    // side loaded without this op's edge (the same window RemoveNode's drop has). (3) Dropping a supernode's
+    // side reloads its full degree on the next read.
+    private fun repairFailed(failed: List<Pair<NodeOp, Throwable>>, warnMsg: String): CompletableFuture<AbyssError?> {
+        if (failed.isEmpty()) return CompletableFuture.completedFuture(null)
+        val (repairable, lost) = failed.partition { (op, _) -> persistentStore != null || (op is NodeOp.AddNode && op.ttl != null) }
+        log.warn("{}; repairing {} op(s), {} unrepairable [nodes={}, edges={}]", warnMsg, repairable.size, lost.size, nodesMapName, edgesMapName, failed.first().second)
+        val repairs = repairable.flatMap { (op, _) -> repairAsync(op) }.map { it.toCompletableFuture() }
+        return CompletableFuture.allOf(*repairs.toTypedArray()).handle { _, ex ->
+            if (ex != null) log.error("Cache repair failed; these op(s) stay stale in the cache [nodes={}, edges={}, ops={}]", nodesMapName, edgesMapName, repairable.map { it.first }, ex)
+            lost.firstOrNull()?.let { AbyssError.Unexpected(it.second) }
+        }
+    }
+
+    private fun repairAsync(op: NodeOp): List<CompletionStage<*>> = when (op) {
+        is NodeOp.AddNode    -> listOf(nodesMap.removeAsync(op.id))
+        is NodeOp.RemoveNode -> listOf(nodesMap.removeAsync(op.id), adjacency.dropAsync(op.id))
+        is NodeOp.AddEdge    ->
+            if (op.ttl != null) emptyList() // store-only, never cached (TODO 1.27)
+            else listOf(edgesMap.removeAsync(edgeKey(op.fromId, op.toId, edgeType(op.edge))), adjacency.dropAsync(op.fromId), adjacency.dropAsync(op.toId))
+        is NodeOp.RemoveEdge ->
+            listOf(edgesMap.removeAsync(edgeKey(op.fromId, op.toId, op.type)), adjacency.dropAsync(op.fromId), adjacency.dropAsync(op.toId))
     }
 
     // Type tags of every cached (non-TTL) AddEdge endpoint, resolved BEFORE the store commit (TODO 1.38): a
