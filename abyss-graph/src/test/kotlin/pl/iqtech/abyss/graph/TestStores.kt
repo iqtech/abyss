@@ -1,6 +1,7 @@
 package pl.iqtech.abyss.graph
 
 import arrow.core.Either
+import com.hazelcast.map.MapInterceptor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,6 +17,7 @@ import pl.iqtech.abyss.store.api.StoredEdge
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 
 // In-memory stores shaped like the real ones: Either.catch { withContext(IO) { commit } }. The CommitGate
@@ -82,3 +84,23 @@ internal class BlockingCommitEphemeralStore : AbyssEphemeralStoreLike {
             }
         }.mapLeft { AbyssError.Unexpected(it) }
 }
+
+// Fails exactly one matching write, then lets everything through (so the repair's own writes succeed).
+// Interceptors see values, not keys, hence the value predicates. Entry processors go through them too
+// (phase #2 spike).
+internal class FailOnce(
+    private val onPut: (old: Any?, new: Any?) -> Boolean = { _, _ -> false },
+    private val onRemove: (removed: Any?) -> Boolean = { false },
+) : MapInterceptor {
+    val fired = AtomicBoolean(false)
+    private fun boom(match: Boolean) { if (match && fired.compareAndSet(false, true)) throw IllegalStateException("injected cache failure") }
+    override fun interceptGet(value: Any?): Any? = null
+    override fun afterGet(value: Any?) {}
+    override fun interceptPut(oldValue: Any?, newValue: Any?): Any? { boom(onPut(oldValue, newValue)); return null }
+    override fun afterPut(value: Any?) {}
+    override fun interceptRemove(removedValue: Any?): Any? { boom(onRemove(removedValue)); return null }
+    override fun afterRemove(value: Any?) {}
+}
+
+internal fun Any?.named(name: String) = this is TestNode && this.name == name
+internal fun Any?.hasNeighbor(nid: NodeId) = this is AdjacencyValue && entries.any { it.neighborId == nid }

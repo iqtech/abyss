@@ -1,6 +1,5 @@
 package pl.iqtech.abyss.graph
 
-import com.hazelcast.map.MapInterceptor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -8,7 +7,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import pl.iqtech.abyss.store.api.AbyssError
 import pl.iqtech.abyss.store.api.NodeId
 import pl.iqtech.abyss.store.api.UuidKeyAdapter
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -22,26 +20,6 @@ import kotlin.uuid.Uuid
 // must not leave the cache serving something the store no longer says: the failed op's keys are evicted and
 // its adjacency owners dropped, so reads fall back to the store. Cache-only mode has nothing to fall back
 // to, so there the failure is a Left.
-
-// Fails exactly one matching write, then lets everything through (so the repair's own writes succeed).
-// Interceptors see values, not keys, hence the value predicates. Entry processors go through them too
-// (phase #2 spike).
-private class FailOnce(
-    private val onPut: (old: Any?, new: Any?) -> Boolean = { _, _ -> false },
-    private val onRemove: (removed: Any?) -> Boolean = { false },
-) : MapInterceptor {
-    val fired = AtomicBoolean(false)
-    private fun boom(match: Boolean) { if (match && fired.compareAndSet(false, true)) throw IllegalStateException("injected cache failure") }
-    override fun interceptGet(value: Any?): Any? = null
-    override fun afterGet(value: Any?) {}
-    override fun interceptPut(oldValue: Any?, newValue: Any?): Any? { boom(onPut(oldValue, newValue)); return null }
-    override fun afterPut(value: Any?) {}
-    override fun interceptRemove(removedValue: Any?): Any? { boom(onRemove(removedValue)); return null }
-    override fun afterRemove(value: Any?) {}
-}
-
-private fun Any?.named(name: String) = this is TestNode && this.name == name
-private fun Any?.hasNeighbor(nid: NodeId) = this is AdjacencyValue && entries.any { it.neighborId == nid }
 
 class CacheRepairTest {
     private val names = mutableListOf<String>()

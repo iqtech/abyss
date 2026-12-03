@@ -41,3 +41,15 @@
   Mutations: loadNode / transaction / scanEdgeIds launch / scanNodesOfType flowOn back on Dispatchers.IO
   each turn only their own T1 entry red; a cast instead of unwrap turns E red (64, not 7).
   Full build green: abyss-graph 429, abyss-store-yugabyte 114, 0 failed.
+- 2026-12-03: phase #4 implemented (Q1/Q2 taken as recommended: TODO 2.35 write path only, cachePopulation
+  failedOps + new cacheRepair). D1 configure hook on create (applied last); D2 YsqlStoreMetrics.call(op,
+  queuedNanos, runNanos, failed) on the 7 point/commit JDBC sites via onIo; D3 AbyssMetrics write-path events
+  wired through the worker and the four public constructors. Red before the implementation (compile stubs):
+  C1 poolSize 2 not 3; S1/S2/S3 no calls; W1 (0,0) events; W2/W3/W5/W6 empty; W4 async repair never fired.
+  S4 and W7 (throwing listener) passed on stubs by construction; their mutation (catch narrowed) turns them
+  red (S4: the seed commit itself fails; W7: listener boom). Mutations: drop configure() red C1; no queue time
+  red S2 (max queued 0 < min run 2.26 ms); no commit event red W1/W2/W5; no population event red W1-W4; no
+  repair event red W3/W4; no partial event red W5; no fanout event red W6/W6b/W6c each on its own kind.
+  Overhead M1(d), interleaved in one JVM: NONE 3194-3213 vs counting 3178-3254 commits/s (no visible cost;
+  48000 listener calls). Docs: MetricsCallbackPlan status/amendments/§8 overturned, idea note, PoolScaling
+  §1/§5. Full build green: abyss-graph 438, abyss-store-yugabyte 120, 0 failed.

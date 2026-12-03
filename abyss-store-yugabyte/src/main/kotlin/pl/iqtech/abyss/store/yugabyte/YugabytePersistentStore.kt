@@ -78,7 +78,8 @@ private val LOCK_ORDER = Comparator<PersistentOp> { a, b ->
 class YugabytePersistentStore(
     private val ysql: DataSource,
     module: SerializersModule = EmptySerializersModule(),
-    private val ysqlSchema: String = "abyss"
+    private val ysqlSchema: String = "abyss",
+    private val metrics: YsqlStoreMetrics = YsqlStoreMetrics.NONE,
 ) : AbyssStoreLike, Closeable {
 
     private val log = LoggerFactory.getLogger(YugabytePersistentStore::class.java)
@@ -93,6 +94,25 @@ class YugabytePersistentStore(
     // ponytail: a foreign DataSource gets 64, today's effective cap; add a constructor parameter when one needs more.
     internal val poolSize: Int = runCatching { ysql.unwrap(HikariDataSource::class.java).maximumPoolSize }.getOrDefault(64)
     private val io = Dispatchers.IO.limitedParallelism(poolSize)
+
+    // Issue #4 (D2): a JDBC call on `io`, timed as queue wait (call -> block start) and run (the block, including
+    // connection acquire and transient-abort retries). A caller cancelled while still queued reports its wait,
+    // run 0, failed. Listener calls are caught: metrics never fail a JDBC call.
+    // ponytail: only the 7 point/commit sites are timed; scans and streams (launch/flowOn) live as long as their
+    // consumer, so a run time means nothing there.
+    private suspend fun <T> onIo(op: YsqlOp, block: suspend () -> T): T {
+        val queuedAt = System.nanoTime()
+        var startedAt = 0L
+        var failed = true
+        try {
+            return withContext(io) { startedAt = System.nanoTime(); block().also { failed = false } }
+        } finally {
+            val end = System.nanoTime()
+            val started = if (startedAt == 0L) end else startedAt
+            try { metrics.call(op, started - queuedAt, end - started, failed) }
+            catch (e: Exception) { log.warn("YsqlStoreMetrics listener threw; ignored [op={}]", op, e) }
+        }
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -140,7 +160,7 @@ class YugabytePersistentStore(
 
     override suspend fun loadNode(id: NodeId): Either<AbyssError, Pair<NodeLike<*>?, kotlin.time.Duration?>> =
         Either.catch {
-            withContext(io) { queryNodeYsql(id)?.let { it to null } ?: (null to null) }
+            onIo(YsqlOp.LOAD_NODE) { queryNodeYsql(id)?.let { it to null } ?: (null to null) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     // Multi-key point read (TODO 2.30). Verified against the live container (YB 2025.1.0.1,
@@ -151,29 +171,29 @@ class YugabytePersistentStore(
     // same contract as loadNode above.
     override suspend fun loadNodes(ids: Collection<NodeId>): Either<AbyssError, Map<NodeId, Pair<NodeLike<*>?, kotlin.time.Duration?>>> =
         Either.catch {
-            if (ids.isEmpty()) emptyMap() else withContext(io) { queryNodesYsql(ids) }
+            if (ids.isEmpty()) emptyMap() else onIo(YsqlOp.LOAD_NODES) { queryNodesYsql(ids) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun loadEdge(fromId: NodeId, toId: NodeId, type: String): Either<AbyssError, Pair<EdgeLike<*, *>?, kotlin.time.Duration?>> =
         Either.catch {
-            withContext(io) { queryEdgeYsql(fromId, toId, type)?.let { it to null } ?: (null to null) }
+            onIo(YsqlOp.LOAD_EDGE) { queryEdgeYsql(fromId, toId, type)?.let { it to null } ?: (null to null) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun loadEdges(fromId: NodeId): Either<AbyssError, List<StoredEdge>> =
         Either.catch {
-            withContext(io) { queryEdgesYsql("from_id", fromId, "to_id").map { (to, edge, toType) -> StoredEdge(fromId, to, edge, null, toType) } }
+            onIo(YsqlOp.LOAD_EDGES) { queryEdgesYsql("from_id", fromId, "to_id").map { (to, edge, toType) -> StoredEdge(fromId, to, edge, null, toType) } }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun loadInEdges(toId: NodeId): Either<AbyssError, List<StoredEdge>> =
         Either.catch {
-            withContext(io) { queryEdgesYsql("to_id", toId, "from_id").map { (from, edge, fromType) -> StoredEdge(from, toId, edge, null, fromType) } }
+            onIo(YsqlOp.LOAD_IN_EDGES) { queryEdgesYsql("to_id", toId, "from_id").map { (from, edge, fromType) -> StoredEdge(from, toId, edge, null, fromType) } }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     override suspend fun transaction(block: suspend AbyssStoreTransactionLike.() -> Unit): Either<AbyssError, Unit> =
         Either.catch {
             val tx = PersistentTransaction()
             tx.block()
-            if (tx.ops.isNotEmpty()) withContext(io) { commitYsql(tx.ops) }
+            if (tx.ops.isNotEmpty()) onIo(YsqlOp.COMMIT) { commitYsql(tx.ops) }
         }.mapLeft { AbyssError.Unexpected(it) }
 
     // Bulk-load path, independent of transaction()/commitYsql: commits ops in chunks of `batchSize`,
@@ -187,7 +207,7 @@ class YugabytePersistentStore(
         Either.catch {
             val tx = PersistentTransaction()
             tx.block()
-            if (tx.ops.isNotEmpty()) withContext(io) { commitYsqlBatched(tx.ops, batchSize) }
+            if (tx.ops.isNotEmpty()) onIo(YsqlOp.COMMIT_BATCH) { commitYsqlBatched(tx.ops, batchSize) }
         }.mapLeft { e ->
             if (e is PartialBatchFailure) AbyssError.BatchPartiallyCommitted(e.committedOps, e.original)
             else AbyssError.Unexpected(e)
@@ -635,7 +655,9 @@ class YugabytePersistentStore(
             ysqlSchema: String = "abyss",
             ysqlMaxPoolSize: Int = 20,
             ysqlLoadBalance: Boolean = true,
-            ysqlTopologyKeys: String? = null
+            ysqlTopologyKeys: String? = null,
+            configure: HikariConfig.() -> Unit = {},
+            metrics: YsqlStoreMetrics = YsqlStoreMetrics.NONE,
         ): YugabytePersistentStore {
             val dataSource = HikariDataSource(HikariConfig().apply {
                 jdbcUrl         = ysqlUrl
@@ -658,8 +680,11 @@ class YugabytePersistentStore(
                 // Optional placement filter, e.g. "cloud1.region1.zone1" (comma-separated, ":n" suffix
                 // sets fallback priority) — keeps SQL coordinator hops on the near tservers.
                 if (ysqlTopologyKeys != null) addDataSourceProperty("topology-keys", ysqlTopologyKeys)
+                // Last, so the host overrides any default above (metrics tracker, connectionTimeout, maxLifetime,
+                // even maximumPoolSize: the store's dispatcher reads the built pool's size via unwrap).
+                configure()
             })
-            return YugabytePersistentStore(dataSource, module, ysqlSchema)
+            return YugabytePersistentStore(dataSource, module, ysqlSchema, metrics)
         }
     }
 }

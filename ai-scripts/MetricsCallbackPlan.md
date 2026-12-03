@@ -1,6 +1,16 @@
 # TODO 2.35 — Metrics callback: persistence and cache-population observability
 
-Status: **plan agreed 2026-10-26** (event list accepted "for now"). Not implemented.
+Status: **plan agreed 2026-10-26** (event list accepted "for now"). **Write path implemented 2026-12-03** under
+issue `commit-cache-divergence-and-pool-sizing` phase #4 (`AbyssMetrics.kt`, probes in `WriteMetricsTest`); the
+read side (storeLoad, adjacencyPreload, outScanVerdict, evictedEdgesHealed) is still open here.
+Amendments made by that phase:
+- `cachePopulation(ops, failedOps: Int, nanos)` replaces `failed: Boolean`: phase #2 settles each op's
+  cache writes separately (`allOf` per op), so the count is free.
+- New `cacheRepair(ops, unrepairable, failed, nanos)`, fired only when `failedOps > 0` (phase #2 repairs
+  failed ops by eviction and an adjacency drop; `unrepairable` = cache-only mode, returned as Left).
+- §5 is superseded: the `allOf` rework happened in phase #2, and the events fire from its settle point
+  (sync: after the await; async: from the completion callback).
+- §8's "store-layer callbacks (pool waits)" is no longer parked; see §8.
 2026-10-28: read-side `failed` agreed as one hook per function (5 functions); `ephemeralStoreHops`
 excluded (§4).
 
@@ -148,6 +158,10 @@ store commit.
 
 - Per-hit counters (Abyss-level hit ratio). Hazelcast stats cover this until shown otherwise.
 - Per-type tags on events.
-- Store-layer callbacks inside `YugabytePersistentStore` (retries, pool waits). The host decorator and
-  driver metrics cover these.
+- ~~Store-layer callbacks inside `YugabytePersistentStore` (retries, pool waits). The host decorator and
+  driver metrics cover these.~~ Overturned 2026-12-03: after issue `commit-cache-divergence-and-pool-sizing`
+  phase #3, JDBC runs on a dispatcher with one thread per connection, so Hikari's acquire time stays near zero
+  and the wait happens in the dispatcher queue, which a host decorator can't separate from the run time. Phase
+  #4 added `YsqlStoreMetrics.call(op, queuedNanos, runNanos, failed)`. Still parked: a separate transient-abort
+  retry count (it shows inside `runNanos`).
 - Traversal-level metrics (hops, fan-out, frontier sizes). A separate question from persistence.

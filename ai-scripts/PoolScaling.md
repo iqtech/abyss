@@ -15,8 +15,10 @@ on `Dispatchers.IO.limitedParallelism(poolSize)`). Only the connection pool is e
   `YugabytePersistentStore(ds, module, schema)`. `poolSize` is read through
   `ysql.unwrap(HikariDataSource::class.java)`, so it also works behind a wrapping DataSource
   (`StoreDispatcherTest` E). Any other DataSource gets 64. [read + executed]
-- Issue #4 adds `configure: HikariConfig.() -> Unit` to `create`, which replaces the second path for most
-  uses.
+- **`create(..., configure = { ... })`** (issue #4): runs last on the `HikariConfig`, so it overrides any
+  Abyss default, `maximumPoolSize` included; the dispatcher follows the built pool (`StoreMetricsTest` C1).
+  This replaces the second path for most uses:
+  `create(..., ysqlMaxPoolSize = 24, configure = { connectionTimeout = 2_000; metricsTrackerFactory = myTracker })`.
 
 ## 2. Connection budget
 
@@ -64,8 +66,12 @@ Before phase #3, a caller waiting for a connection blocked an IO thread inside H
 and Hikari's acquire-time metric showed the wait. Now the dispatcher has exactly one thread per
 connection, so a thread almost always finds a free connection: **Hikari's acquire time will read close to
 zero.** The wait moved into the store dispatcher's queue, where the caller is suspended and still
-cancellable. That queue has no timeout and no Hikari metric. Issue #4 adds a store-level hook that
-reports queue wait and run time per JDBC call. Without it the pool can't be sized from data.
+cancellable. That queue has no timeout and no Hikari metric. Issue #4 added the store-level hook:
+`create(..., metrics = object : YsqlStoreMetrics { override fun call(op, queuedNanos, runNanos, failed) {...} })`
+reports queue wait and run time per JDBC call (point reads and commits; scans aren't timed). Its cost
+measured at nothing visible: 3194-3213 commits/s with `NONE` against 3178-3254 with a counting
+listener, interleaved in one JVM (`StoreDispatcherTest` M1(d)). On the graph side, `AbyssMetrics`
+(`commit`, `cachePopulation`, `cacheRepair`) splits commit time from cache time.
 
 ## 6. Sizing procedure and open inputs
 

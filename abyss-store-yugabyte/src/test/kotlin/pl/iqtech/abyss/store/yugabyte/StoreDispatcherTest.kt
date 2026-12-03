@@ -197,6 +197,25 @@ class StoreDispatcherTest {
         println("M1 (b) contended : %.0f commits/s  p50 %.2f ms  p99 %.2f ms  background %.0f it/s".format(contended.perSec, contended.p50Ms, contended.p99Ms, bgRate))
     }
 
+    // Phase #4: cost of the YsqlStoreMetrics hook itself. NONE and a counting listener, interleaved in one JVM
+    // (3 rounds), so warm-up and machine drift hit both sides alike.
+    @Test
+    fun `M1d listener overhead, NONE vs counting`() {
+        if (System.getProperty("perf") == null) return
+        val calls = AtomicInteger()
+        val none = store(pool = 20)
+        val counting = YugabytePersistentStore.create(ysqlUrl = url, ysqlUser = "abyss", ysqlPassword = "abyss", ysqlSchema = schema,
+            module = module, ysqlMaxPoolSize = 20, metrics = object : YsqlStoreMetrics {
+                override fun call(op: YsqlOp, queuedNanos: Long, runNanos: Long, failed: Boolean) { calls.incrementAndGet() }
+            }).also { stores += it }
+        val results = runBlocking { List(3) { listOf(scenario(none), scenario(counting)) } }
+        results.forEachIndexed { i, (n, c) ->
+            println("M1 (d) round ${i + 1}: NONE %.0f commits/s p50 %.2f p99 %.2f | counting %.0f commits/s p50 %.2f p99 %.2f"
+                .format(n.perSec, n.p50Ms, n.p99Ms, c.perSec, c.p50Ms, c.p99Ms))
+        }
+        println("M1 (d) listener calls: ${calls.get()}")
+    }
+
     @Test
     fun `M1c peak active connections with a pool above 64`() {
         if (System.getProperty("perf") == null) return

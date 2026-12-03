@@ -87,6 +87,7 @@ internal class AbyssSchemaWorker(
     private val adjacencyShardCount: Int = 16,
     hopFanoutParallelism: Int = 256,
     private val evictionVerifiedExternally: Boolean = false,
+    private val metrics: AbyssMetrics = AbyssMetrics.NONE,
 ) : NodeIdEngine {
 
     private val log = LoggerFactory.getLogger(AbyssSchemaWorker::class.java)
@@ -487,7 +488,7 @@ internal class AbyssSchemaWorker(
         currentCoroutineContext().ensureActive()
         return withContext(NonCancellable) {
             if (persistentStore != null) {
-                val storeResult = persistentStore.transaction { ops.forEach { applyPersistentOp(it) } }
+                val storeResult = timedCommit(CommitKind.TRANSACTION, ops.size) { persistentStore.transaction { ops.forEach { applyPersistentOp(it) } } }
                 if (storeResult.isLeft()) {
                     val err = storeResult.leftOrNull()
                     log.error("Store transaction failed; cache unchanged [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, err, err?.cause())
@@ -497,7 +498,7 @@ internal class AbyssSchemaWorker(
             val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
             if (deletes.isNotEmpty()) {
                 ephemeralStore.transaction { deletes.forEach { applyEphemeralOp(it) } }
-                    .onLeft { log.warn("Ephemeral delete fanout failed during transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
+                    .onLeft { emit { deleteFanoutFailed(CommitKind.TRANSACTION) }; log.warn("Ephemeral delete fanout failed during transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
             }
 
             populateCache(ops, nodeTags, "Cache update failed after store commit")?.let { return@withContext it.left() }
@@ -523,10 +524,11 @@ internal class AbyssSchemaWorker(
         currentCoroutineContext().ensureActive()
         return withContext(NonCancellable) {
             if (persistentStore != null) {
-                val storeResult = persistentStore.batchTransaction(batchSize) { ops.forEach { applyPersistentOp(it) } }
+                val storeResult = timedCommit(CommitKind.BATCH, ops.size) { persistentStore.batchTransaction(batchSize) { ops.forEach { applyPersistentOp(it) } } }
                 if (storeResult.isLeft()) {
                     val err = storeResult.leftOrNull()
                     val committed = (err as? AbyssError.BatchPartiallyCommitted)?.committedOps ?: 0
+                    if (committed > 0) emit { batchPartiallyCommitted(committed, ops.size) }
                     if (committed > 0) populateCache(ops.take(committed), nodeTags, "Cache update failed after partial batch store commit")
                     log.error("Batch transaction failed partway; {} of {} op(s) committed and cache-synced before the failure [nodes={}, edges={}, error={}]", committed, ops.size, nodesMapName, edgesMapName, err, err?.cause())
                     return@withContext storeResult
@@ -535,7 +537,7 @@ internal class AbyssSchemaWorker(
             val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
             if (deletes.isNotEmpty()) {
                 ephemeralStore.transaction { deletes.forEach { applyEphemeralOp(it) } }
-                    .onLeft { log.warn("Ephemeral delete fanout failed during batch transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
+                    .onLeft { emit { deleteFanoutFailed(CommitKind.BATCH) }; log.warn("Ephemeral delete fanout failed during batch transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
             }
 
             populateCache(ops, nodeTags, "Cache update failed after batch store commit")?.let { return@withContext it.left() }
@@ -554,7 +556,7 @@ internal class AbyssSchemaWorker(
         // Commit + cache update as one non-cancellable unit, see transaction().
         currentCoroutineContext().ensureActive()
         return withContext(NonCancellable) {
-            val storeResult = ephemeralStore.transaction { ops.forEach { applyEphemeralOp(it) } }
+            val storeResult = timedCommit(CommitKind.EPHEMERAL, ops.size) { ephemeralStore.transaction { ops.forEach { applyEphemeralOp(it) } } }
             if (storeResult.isLeft()) {
                 val err = storeResult.leftOrNull()
                 log.error("Ephemeral store commit failed; cache unchanged [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, err, err?.cause())
@@ -563,7 +565,7 @@ internal class AbyssSchemaWorker(
             val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
             if (persistentStore != null && deletes.isNotEmpty()) {
                 persistentStore.transaction { deletes.forEach { applyPersistentOp(it) } }
-                    .onLeft { log.warn("Persistent delete fanout failed during ephemeral commit; stale persistent data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
+                    .onLeft { emit { deleteFanoutFailed(CommitKind.EPHEMERAL) }; log.warn("Persistent delete fanout failed during ephemeral commit; stale persistent data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
             }
 
             populateCache(ops, nodeTags, "Cache update failed after ephemeral store commit")?.let { return@withContext it.left() }
@@ -641,12 +643,15 @@ internal class AbyssSchemaWorker(
     // ponytail: fire-and-forget returns before anything settles, so there the repair runs on the callback and
     // a cache-only failure can only be logged, not returned.
     private suspend fun populateCache(ops: List<NodeOp>, nodeTags: Map<NodeId, Short?>, warnMsg: String): AbyssError? {
+        val startedAt = System.nanoTime()
         val settled = ops.map { op ->
             val stages = applyToCacheAsync(op, nodeTags).map { it.toCompletableFuture() }
             CompletableFuture.allOf(*stages.toTypedArray()).handle { _, ex -> ex }
         }
         val outcome = CompletableFuture.allOf(*settled.toTypedArray()).thenCompose {
-            repairFailed(ops.zip(settled).mapNotNull { (op, f) -> f.join()?.let { op to it } }, warnMsg)
+            val failed = ops.zip(settled).mapNotNull { (op, f) -> f.join()?.let { op to it } }
+            emit { cachePopulation(ops.size, failed.size, System.nanoTime() - startedAt) }
+            repairFailed(failed, warnMsg)
         }
         if (!asyncCachePopulation) return outcome.asDeferred().await()
         outcome.whenComplete { err, ex ->
@@ -664,13 +669,30 @@ internal class AbyssSchemaWorker(
     // side reloads its full degree on the next read.
     private fun repairFailed(failed: List<Pair<NodeOp, Throwable>>, warnMsg: String): CompletableFuture<AbyssError?> {
         if (failed.isEmpty()) return CompletableFuture.completedFuture(null)
+        val startedAt = System.nanoTime()
         val (repairable, lost) = failed.partition { (op, _) -> persistentStore != null || (op is NodeOp.AddNode && op.ttl != null) }
         log.warn("{}; repairing {} op(s), {} unrepairable [nodes={}, edges={}]", warnMsg, repairable.size, lost.size, nodesMapName, edgesMapName, failed.first().second)
         val repairs = repairable.flatMap { (op, _) -> repairAsync(op) }.map { it.toCompletableFuture() }
         return CompletableFuture.allOf(*repairs.toTypedArray()).handle { _, ex ->
             if (ex != null) log.error("Cache repair failed; these op(s) stay stale in the cache [nodes={}, edges={}, ops={}]", nodesMapName, edgesMapName, repairable.map { it.first }, ex)
+            emit { cacheRepair(failed.size, lost.size, ex != null, System.nanoTime() - startedAt) }
             lost.firstOrNull()?.let { AbyssError.Unexpected(it.second) }
         }
+    }
+
+    // Issue #4 (D3, TODO 2.35 write path): every listener call goes through here, so a throwing listener never
+    // fails a commit or skips cache population.
+    private inline fun emit(event: AbyssMetrics.() -> Unit) {
+        try { metrics.event() } catch (e: Exception) { log.warn("AbyssMetrics listener threw; ignored [nodes={}, edges={}]", nodesMapName, edgesMapName, e) }
+    }
+
+    // The store call of a commit, timed and reported as one commit event.
+    private suspend fun timedCommit(kind: CommitKind, ops: Int, store: suspend () -> Either<AbyssError, Unit>): Either<AbyssError, Unit> {
+        val startedAt = System.nanoTime()
+        val result = store()
+        val storeNanos = System.nanoTime() - startedAt
+        emit { commit(kind, ops, result.isLeft(), storeNanos) }
+        return result
     }
 
     private fun repairAsync(op: NodeOp): List<CompletionStage<*>> = when (op) {

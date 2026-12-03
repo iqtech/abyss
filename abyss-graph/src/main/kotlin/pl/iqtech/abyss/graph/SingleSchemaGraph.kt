@@ -26,5 +26,6 @@ fun <ID> SingleSchemaGraph(
     module: SerializersModule = EmptySerializersModule(),
     adjacencyShardCount: Int = 16,
     hopFanoutParallelism: Int = 256,
+    metrics: AbyssMetrics = AbyssMetrics.NONE,
 ): AbyssGraphSchema<ID> =
-    AbyssGraphSchema(adapter, hazelcast, nodesMapName, edgesMapName, edgesAdjacencyMapName, persistentStore, ephemeralStore, asyncCachePopulation, module, adjacencyShardCount, hopFanoutParallelism)
+    AbyssGraphSchema(adapter, hazelcast, nodesMapName, edgesMapName, edgesAdjacencyMapName, persistentStore, ephemeralStore, asyncCachePopulation, module, adjacencyShardCount, hopFanoutParallelism, metrics = metrics)

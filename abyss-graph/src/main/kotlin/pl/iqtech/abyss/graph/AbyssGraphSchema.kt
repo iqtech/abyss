@@ -79,12 +79,13 @@ class AbyssGraphSchema<ID> internal constructor(
         adjacencyShardCount: Int = 16,
         hopFanoutParallelism: Int = 256,
         evictionVerifiedExternally: Boolean = false,
+        metrics: AbyssMetrics = AbyssMetrics.NONE,
     ) : this(
         HeaderlessKeyAdapter(adapter),
         AbyssSchemaWorker(
             hazelcast, nodesMapName, edgesMapName, edgesAdjacencyMapName, persistentStore, ephemeralStore, asyncCachePopulation,
             SingleSchemaResolution(HeaderlessKeyAdapter(adapter)), module, adjacencyShardCount, hopFanoutParallelism,
-            evictionVerifiedExternally,
+            evictionVerifiedExternally, metrics,
         ),
     )
 

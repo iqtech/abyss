@@ -62,6 +62,7 @@ class HomogeneousSchemaGraph<ID>(
     adjacencyShardCount: Int = 16,
     hopFanoutParallelism: Int = 256,
     evictionVerifiedExternally: Boolean = false,
+    metrics: AbyssMetrics = AbyssMetrics.NONE,
 ) : NodeIdEngine {
 
     init { require(tagWidth != SchemaTagWidth.NONE) { "tagWidth must be tagged; use SingleSchemaGraph for untagged single-schema graphs" } }
@@ -69,7 +70,7 @@ class HomogeneousSchemaGraph<ID>(
     private val worker = AbyssSchemaWorker(
         hazelcast, nodesMapName, edgesMapName, edgesAdjacencyMapName, persistentStore, ephemeralStore, asyncCachePopulation,
         HomogeneousSchemaResolution(tagWidth, keyAdapter.nodeKeyKind), module, adjacencyShardCount, hopFanoutParallelism,
-        evictionVerifiedExternally,
+        evictionVerifiedExternally, metrics,
     )
 
     fun forTag(tag: SchemaTag): AbyssGraphSchema<ID> =
