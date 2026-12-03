@@ -11,3 +11,6 @@
   Mutations: A (no NonCancellable in transaction) red P1a-c only; B (batch) red P2 only; C (ephemeral)
   red P3 only; D (no ensureActive in transaction) red P4 only. ensureActive in batchTransaction and
   ephemeral has no dedicated probe. Full build green: abyss-graph 421, abyss-store-yugabyte 110, 0 failed.
+- 2026-12-03: P4 split into P4a (transaction), P4b (batchTransaction), P4c (ephemeral). Mutations: drop
+  ensureActive from transaction / batchTransaction / ephemeral turns only P4a / P4b / P4c red. Full build
+  green: abyss-graph 423, abyss-store-yugabyte 110, 0 failed.

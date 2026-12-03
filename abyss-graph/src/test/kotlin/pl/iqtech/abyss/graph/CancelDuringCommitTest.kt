@@ -176,19 +176,29 @@ class CancelDuringCommitTest {
     }
 
     // Guards the fix itself: NonCancellable disables the store's own entry check, so without ensureActive()
-    // a caller cancelled before the commit would still commit.
-    @Test
-    fun `P4 caller cancelled before the commit writes nothing`() = runBlocking {
+    // a caller cancelled before the commit would still commit. The tx cancels its own caller after addNode(x);
+    // an edgeless addNode does no preCommit reads, so nothing suspends before the worker's check.
+    private fun assertCancelledBeforeCommitWritesNothing(
+        storeNodes: Map<NodeId, NodeLike<*>>,
+        tx: suspend (TestNode, suspend () -> Unit) -> Unit
+    ) = runBlocking {
         val x = TestNode(id = Uuid.random(), name = "x")
-        val job = launch(Dispatchers.Default) {
-            g.transaction {
-                addNode(x)
-                currentCoroutineContext().job.cancel()
-            }
-        }
+        val job = launch(Dispatchers.Default) { tx(x) { currentCoroutineContext().job.cancel() } }
         job.join()
         assertTrue(job.isCancelled)
-        assertNull(store.nodes[nid(x)], "a caller cancelled before the commit must not commit")
+        assertNull(storeNodes[nid(x)], "a caller cancelled before the commit must not commit")
         assertFalse(nodesMap.containsKey(nid(x)), "nor touch the cache")
     }
+
+    @Test
+    fun `P4a transaction - caller cancelled before the commit writes nothing`() =
+        assertCancelledBeforeCommitWritesNothing(store.nodes) { x, cancel -> g.transaction { addNode(x); cancel() } }
+
+    @Test
+    fun `P4b batchTransaction - caller cancelled before the commit writes nothing`() =
+        assertCancelledBeforeCommitWritesNothing(store.nodes) { x, cancel -> g.batchTransaction(batchSize = 2) { addNode(x); cancel() } }
+
+    @Test
+    fun `P4c ephemeral - caller cancelled before the commit writes nothing`() =
+        assertCancelledBeforeCommitWritesNothing(eph.nodes) { x, cancel -> g.ephemeral(ttl = 60.seconds) { addNode(x); cancel() } }
 }
