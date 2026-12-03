@@ -53,3 +53,4 @@
   Overhead M1(d), interleaved in one JVM: NONE 3194-3213 vs counting 3178-3254 commits/s (no visible cost;
   48000 listener calls). Docs: MetricsCallbackPlan status/amendments/§8 overturned, idea note, PoolScaling
   §1/§5. Full build green: abyss-graph 438, abyss-store-yugabyte 120, 0 failed.
+- 2026-12-03: 5. Implement -> 6. Test
