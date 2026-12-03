@@ -13,7 +13,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -472,23 +475,34 @@ internal class AbyssSchemaWorker(
             ops to resolveEdgeEndpointTags(ops)
         }.getOrElse { return it.left() }
 
-        if (persistentStore != null) {
-            val storeResult = persistentStore.transaction { ops.forEach { applyPersistentOp(it) } }
-            if (storeResult.isLeft()) {
-                val err = storeResult.leftOrNull()
-                log.error("Store transaction failed; cache unchanged [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, err, err?.cause())
-                return storeResult
+        // Issue commit-cache-divergence-and-pool-sizing #1: a store commit runs blocking I/O that cancellation
+        // can't interrupt, so it lands, and withContext then drops its result for a cancelled caller. The
+        // commit and the cache update are therefore one unit: NonCancellable from the store call through
+        // populateCache. The caller sees its cancellation at its next suspension point, with the cache
+        // matching the store. ensureActive() first: NonCancellable also disables the store's own entry
+        // check, so a caller already cancelled must not start the commit (CancelDuringCommitTest P4).
+        // ponytail: in sync mode a hung Hazelcast now holds a cancelled caller until Hazelcast's invocation
+        // timeout; asyncCachePopulation doesn't wait. Same shape in batchTransaction and ephemeral below.
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            if (persistentStore != null) {
+                val storeResult = persistentStore.transaction { ops.forEach { applyPersistentOp(it) } }
+                if (storeResult.isLeft()) {
+                    val err = storeResult.leftOrNull()
+                    log.error("Store transaction failed; cache unchanged [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, err, err?.cause())
+                    return@withContext storeResult
+                }
             }
-        }
-        val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
-        if (deletes.isNotEmpty()) {
-            ephemeralStore.transaction { deletes.forEach { applyEphemeralOp(it) } }
-                .onLeft { log.warn("Ephemeral delete fanout failed during transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
-        }
+            val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
+            if (deletes.isNotEmpty()) {
+                ephemeralStore.transaction { deletes.forEach { applyEphemeralOp(it) } }
+                    .onLeft { log.warn("Ephemeral delete fanout failed during transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
+            }
 
-        populateCache(ops, nodeTags, "Cache update failed after store commit; cache may be stale")
-        log.debug("Transaction committed [{} op(s), nodes={}, edges={}]", ops.size, nodesMapName, edgesMapName)
-        return Unit.right()
+            populateCache(ops, nodeTags, "Cache update failed after store commit; cache may be stale")
+            log.debug("Transaction committed [{} op(s), nodes={}, edges={}]", ops.size, nodesMapName, edgesMapName)
+            Unit.right()
+        }
     }
 
     // Bulk-load path, independent of transaction(): commits the persistent side in `batchSize`-sized
@@ -504,25 +518,29 @@ internal class AbyssSchemaWorker(
             ops to resolveEdgeEndpointTags(ops)
         }.getOrElse { return it.left() }
 
-        if (persistentStore != null) {
-            val storeResult = persistentStore.batchTransaction(batchSize) { ops.forEach { applyPersistentOp(it) } }
-            if (storeResult.isLeft()) {
-                val err = storeResult.leftOrNull()
-                val committed = (err as? AbyssError.BatchPartiallyCommitted)?.committedOps ?: 0
-                if (committed > 0) populateCache(ops.take(committed), nodeTags, "Cache update failed after partial batch store commit; cache may be stale")
-                log.error("Batch transaction failed partway; {} of {} op(s) committed and cache-synced before the failure [nodes={}, edges={}, error={}]", committed, ops.size, nodesMapName, edgesMapName, err, err?.cause())
-                return storeResult
+        // Commit + cache update as one non-cancellable unit, see transaction().
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            if (persistentStore != null) {
+                val storeResult = persistentStore.batchTransaction(batchSize) { ops.forEach { applyPersistentOp(it) } }
+                if (storeResult.isLeft()) {
+                    val err = storeResult.leftOrNull()
+                    val committed = (err as? AbyssError.BatchPartiallyCommitted)?.committedOps ?: 0
+                    if (committed > 0) populateCache(ops.take(committed), nodeTags, "Cache update failed after partial batch store commit; cache may be stale")
+                    log.error("Batch transaction failed partway; {} of {} op(s) committed and cache-synced before the failure [nodes={}, edges={}, error={}]", committed, ops.size, nodesMapName, edgesMapName, err, err?.cause())
+                    return@withContext storeResult
+                }
             }
-        }
-        val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
-        if (deletes.isNotEmpty()) {
-            ephemeralStore.transaction { deletes.forEach { applyEphemeralOp(it) } }
-                .onLeft { log.warn("Ephemeral delete fanout failed during batch transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
-        }
+            val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
+            if (deletes.isNotEmpty()) {
+                ephemeralStore.transaction { deletes.forEach { applyEphemeralOp(it) } }
+                    .onLeft { log.warn("Ephemeral delete fanout failed during batch transaction; stale ephemeral data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
+            }
 
-        populateCache(ops, nodeTags, "Cache update failed after batch store commit; cache may be stale")
-        log.debug("Batch transaction committed [{} op(s), batchSize={}, nodes={}, edges={}]", ops.size, batchSize, nodesMapName, edgesMapName)
-        return Unit.right()
+            populateCache(ops, nodeTags, "Cache update failed after batch store commit; cache may be stale")
+            log.debug("Batch transaction committed [{} op(s), batchSize={}, nodes={}, edges={}]", ops.size, batchSize, nodesMapName, edgesMapName)
+            Unit.right()
+        }
     }
 
     suspend fun ephemeral(baseOps: List<NodeOp>, checkIntegrity: Boolean): Either<AbyssError, Unit> {
@@ -532,21 +550,25 @@ internal class AbyssSchemaWorker(
             ops to resolveEdgeEndpointTags(ops)
         }.getOrElse { return it.left() }
 
-        val storeResult = ephemeralStore.transaction { ops.forEach { applyEphemeralOp(it) } }
-        if (storeResult.isLeft()) {
-            val err = storeResult.leftOrNull()
-            log.error("Ephemeral store commit failed; cache unchanged [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, err, err?.cause())
-            return storeResult
-        }
-        val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
-        if (persistentStore != null && deletes.isNotEmpty()) {
-            persistentStore.transaction { deletes.forEach { applyPersistentOp(it) } }
-                .onLeft { log.warn("Persistent delete fanout failed during ephemeral commit; stale persistent data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
-        }
+        // Commit + cache update as one non-cancellable unit, see transaction().
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            val storeResult = ephemeralStore.transaction { ops.forEach { applyEphemeralOp(it) } }
+            if (storeResult.isLeft()) {
+                val err = storeResult.leftOrNull()
+                log.error("Ephemeral store commit failed; cache unchanged [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, err, err?.cause())
+                return@withContext storeResult
+            }
+            val deletes = ops.filter { it is NodeOp.RemoveNode || it is NodeOp.RemoveEdge }
+            if (persistentStore != null && deletes.isNotEmpty()) {
+                persistentStore.transaction { deletes.forEach { applyPersistentOp(it) } }
+                    .onLeft { log.warn("Persistent delete fanout failed during ephemeral commit; stale persistent data possible [nodes={}, edges={}, error={}]", nodesMapName, edgesMapName, it, it.cause()) }
+            }
 
-        populateCache(ops, nodeTags, "Cache update failed after ephemeral store commit; cache may be stale")
-        log.debug("Ephemeral committed [{} op(s), nodes={}, edges={}]", ops.size, nodesMapName, edgesMapName)
-        return Unit.right()
+            populateCache(ops, nodeTags, "Cache update failed after ephemeral store commit; cache may be stale")
+            log.debug("Ephemeral committed [{} op(s), nodes={}, edges={}]", ops.size, nodesMapName, edgesMapName)
+            Unit.right()
+        }
     }
 
     private suspend fun expandCascades(baseOps: List<NodeOp>): List<NodeOp> {
