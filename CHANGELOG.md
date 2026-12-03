@@ -1,3 +1,9 @@
+## [0.37.4] - 2026-12-03
+
+- A commit whose caller is cancelled still populates the cache (`withContext(NonCancellable)`); a cache write that fails after the store commit is repaired by eviction plus an adjacency drop (Left in cache-only mode)
+- YSQL JDBC runs on `Dispatchers.IO.limitedParallelism(poolSize)` instead of the shared IO: peak connections at pool 100 went 64 → 100, contended p99 90 → 64 ms, Hazelcast-side background load 2,098 → 12,447 it/s
+- New hooks: `create(..., configure = { HikariConfig })`, `YsqlStoreMetrics.call(op, queuedNanos, runNanos, failed)`, and the `AbyssMetrics` write-path events (commit, cachePopulation, cacheRepair, deleteFanoutFailed, batchPartiallyCommitted); no measurable commit cost. Pool sizing guide in `ai-scripts/PoolScaling.md`
+
 ## [0.37.3] - 2026-12-02
 
 - Cold-cache adjacency preload is linear in degree, no longer quadratic: one merge write per shard (new `AdjacencyBulkAddProcessor` Compact type) instead of one shard rewrite per edge, and the edge-cache `putIfAbsent` calls run concurrently. 107k-edge cold warm 215 s → 3.7 s on one embedded member (`docs/performance.md`)
