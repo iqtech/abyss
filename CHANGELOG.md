@@ -1,3 +1,8 @@
+## [0.37.5] - 2026-12-07
+
+- Store scans (`scanNodesOfType`, `scanNodeIds`, `scanEdgeIds`) read one `SERIALIZABLE READ ONLY DEFERRABLE` snapshot. Before, a scan crossing tablets under concurrent writes either silently returned duplicate rows from mixed snapshots (`scanNodesOfType`: 80,001 rows for 60,001) or failed with `Restart read required`. The read takes no locks, and each scan (each fan-out worker) waits out `max_clock_skew_usec` once, ~500 ms by default. The fan-out and tag scans now stream (`fetchSize` honoured) instead of pulling whole ranges into memory
+- `batchTransaction` groups node and edge saves by statement within each run of saves: the ingest shape of one node save plus one edge save per event goes from one round trip per op to one per statement, 501 → 8,030 ops/s (16.0x) on 10,006 ops. Other shapes are unchanged
+
 ## [0.37.4] - 2026-12-03
 
 - A commit whose caller is cancelled still populates the cache (`withContext(NonCancellable)`); a cache write that fails after the store commit is repaired by eviction plus an adjacency drop (Left in cache-only mode)
