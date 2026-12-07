@@ -35,6 +35,7 @@ import pl.iqtech.abyss.store.api.NodeVersion
 import pl.iqtech.abyss.store.api.WithHistory
 import pl.iqtech.abyss.store.api.abyssSerializersModule
 import java.io.Closeable
+import java.sql.Connection
 import java.sql.SQLException
 import java.sql.Timestamp
 import java.sql.Types
@@ -225,8 +226,8 @@ class YugabytePersistentStore(
     override fun scanNodeIds(tag: String?, parallelism: Int): Flow<NodeId> = channelFlow {
         if (tag != null) {
             launch(io) {
-                ysql.connection.use { conn ->
-                    conn.prepareStatement("SELECT id FROM $ysqlSchema.nodes WHERE tags @> ?").use { stmt ->
+                snapshotRead { conn ->
+                    conn.prepareStatement("SELECT id FROM $ysqlSchema.nodes WHERE tags @> ?").apply { fetchSize = 500 }.use { stmt ->
                         stmt.setArray(1, conn.createArrayOf("text", arrayOf(tag)))
                         val rs = stmt.executeQuery()
                         while (rs.next()) send(NodeId(rs.getBytes("id")))
@@ -237,7 +238,7 @@ class YugabytePersistentStore(
         }
         hashCodeRanges(parallelism).forEach { (lo, hi) ->
             launch(io) {
-                ysql.connection.use { conn ->
+                snapshotRead { conn ->
                     conn.prepareStatement(
                         "SELECT id FROM $ysqlSchema.nodes WHERE yb_hash_code(id) BETWEEN ? AND ?"
                     ).apply { fetchSize = 500 }.use { stmt ->
@@ -254,7 +255,7 @@ class YugabytePersistentStore(
     override fun scanEdgeIds(parallelism: Int): Flow<Pair<NodeId, NodeId>> = channelFlow {
         hashCodeRanges(parallelism).forEach { (lo, hi) ->
             launch(io) {
-                ysql.connection.use { conn ->
+                snapshotRead { conn ->
                     conn.prepareStatement(
                         "SELECT from_id, to_id FROM $ysqlSchema.edges WHERE yb_hash_code(from_id) BETWEEN ? AND ?"
                     ).apply { fetchSize = 500 }.use { stmt ->
@@ -277,16 +278,11 @@ class YugabytePersistentStore(
     // ponytail: index path only. Above ~2% type share a pkey-hinted yb_hash_code fan-out is faster
     // (ai-scripts/TypeIndexScanPlan.md §5.2); route to it when a large-type scan shows up.
     override fun scanNodesOfType(type: String): Either<AbyssError, Flow<Pair<NodeId, NodeLike<*>>>> = Either.Right(flow {
-        ysql.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                conn.prepareStatement("SELECT id, data FROM $ysqlSchema.nodes WHERE type = ?").apply { fetchSize = 500 }.use { stmt ->
-                    stmt.setString(1, type)
-                    val rs = stmt.executeQuery()
-                    while (rs.next()) emit(NodeId(rs.getBytes("id")) to json.decodeFromString(nodeSer, rs.getString("data")))
-                }
-            } finally {
-                runCatching { conn.rollback() }
+        snapshotRead { conn ->
+            conn.prepareStatement("SELECT id, data FROM $ysqlSchema.nodes WHERE type = ?").apply { fetchSize = 500 }.use { stmt ->
+                stmt.setString(1, type)
+                val rs = stmt.executeQuery()
+                while (rs.next()) emit(NodeId(rs.getBytes("id")) to json.decodeFromString(nodeSer, rs.getString("data")))
             }
         }
     }.flowOn(io))
@@ -321,6 +317,25 @@ class YugabytePersistentStore(
                 }
             }
         }.flowOn(io))
+    }
+
+    // A multi-row read across tablets, under concurrent writes, needs a read restart once a later tablet
+    // sees a write inside the clock-skew window. YSQL can't restart once rows have reached the client:
+    // a streamed cursor silently REPLAYS the rows already sent from a newer snapshot (duplicates, mixed
+    // snapshots), and an autocommit query past ysql_output_buffer_size fails with "Restart read required"
+    // (ScanReadRestartTest 1-4). READ ONLY DEFERRABLE waits out max_clock_skew_usec once (~500 ms default),
+    // then reads a snapshot that can't need a restart. It takes no locks, while a read-write SERIALIZABLE
+    // read takes STRONG_READ per tablet and blocks writers (verified on YB 2025.1, flow
+    // scannodesoftype-read-restart/probes). autoCommit off also makes fetchSize a server-side cursor.
+    // Read-only, so it ends in a rollback.
+    private inline fun <T> snapshotRead(block: (Connection) -> T): T = ysql.connection.use { conn ->
+        conn.autoCommit = false
+        try {
+            conn.createStatement().use { it.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE") }
+            block(conn)
+        } finally {
+            runCatching { conn.rollback() }
+        }
     }
 
     // yb_hash_code() is bounded 0..65535 (proven in YsqlPartitionScanFeasibilityTest); splits it into
