@@ -60,3 +60,33 @@ partitioned without proving per-row order across the delete, and it's out of sco
   style of `NodeHistoryTest` #5, and edges land on the right statement.
 - Before and after through the real store: alternating and grouped, plus plain-only and history-only, to
   show nothing else moved. Grouped should not get slower.
+
+## Results (2026-12-07)
+
+Fix as planned: `statementOrder`'s run takes `SaveNode` and `SaveEdge`, grouped with
+`groupBy(::statementOf)` (first-seen key order, stable values). That replaces the history/plain
+`partition`.
+
+Guard `BatchStatementGroupingTest`: the store's DataSource is proxied down to PreparedStatement, and
+each `executeBatch`/`executeUpdate` counts as one round.
+
+| case | old code | fix |
+|---|---|---|
+| 1: 7 alternating node/edge saves | 14 rounds (red) | 2 |
+| 2: h e p e h e p e h | 9 (red) | 3 |
+| 3: S E S E D S E | 7 (red) | 5 (the delete stays a boundary) |
+| 4: per-row order, delete + repeated edge key | green | green |
+
+The guard check is the red run above: the same test on the unchanged code.
+
+Real store (`EdgeHistoryProbeTest` real store, `-Pperf`, 10,006 ops, median of 5 interleaved rounds).
+Both columns were run today on the same machine, with the fix stashed for the baseline:
+
+| shape | before | after |
+|---|---|---|
+| alternating | 19,979 ms, 501 ops/s | **1,246 ms, 8,030 ops/s (16.0x)** |
+| nodes_then_edges | 1,249 | 1,236 |
+| plain_only (new control) | 1,026 | 1,039 |
+| history_only (new control) | 744 | 733 |
+
+Full `./gradlew build`: 566 tests, 0 failed.
