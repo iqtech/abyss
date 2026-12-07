@@ -581,20 +581,21 @@ class YugabytePersistentStore(
                 upsertHistory.executeUpdate()
             }
 
-            // Stably partitions each run of node saves by statement, so a mixed chunk costs two statements
-            // rather than one per type change (10007 mixed ops: 8.2x, idea.md). Per-row order holds: an id
-            // always binds the same statement, its type being immutable, and deletes stay in place as run
-            // boundaries. Ops stay inside their chunk, so the worker's ops.take(committed) replay stays exact.
+            // Stably groups each run of saves, node and edge alike, by statement, first seen first, so a mixed
+            // chunk costs one round per statement rather than one per change of statement (history vs plain
+            // nodes over 10007 ops: 8.2x, nodes-history idea.md; alternating node and edge saves: 498 vs 7712
+            // ops/s, flow batch-partition-node-and-edge-saves). Per-row order holds: a row always binds the
+            // same statement (node type is immutable, an edge's type is in its key), node and edge rows never
+            // coincide, the tables have no FKs or triggers, and deletes stay in place as run boundaries.
+            // Ops stay inside their chunk, so the worker's ops.take(committed) replay stays exact.
             fun statementOrder(chunk: List<PersistentOp>): List<PersistentOp> {
                 val ordered = ArrayList<PersistentOp>(chunk.size)
                 var i = 0
                 while (i < chunk.size) {
                     var j = i
-                    while (j < chunk.size && chunk[j] is PersistentOp.SaveNode) j++
+                    while (j < chunk.size && (chunk[j] is PersistentOp.SaveNode || chunk[j] is PersistentOp.SaveEdge)) j++
                     if (j == i) { ordered += chunk[i++]; continue }
-                    val (history, plainSaves) = chunk.subList(i, j).partition { statementOf(it) === upsertHistory }
-                    ordered += history
-                    ordered += plainSaves
+                    chunk.subList(i, j).groupBy(::statementOf).values.forEach { ordered += it }
                     i = j
                 }
                 return ordered

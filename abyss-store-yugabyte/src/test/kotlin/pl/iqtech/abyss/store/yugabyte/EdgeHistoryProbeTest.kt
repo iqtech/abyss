@@ -257,8 +257,10 @@ class EdgeHistoryProbeTest {
         }
     }
 
-    // Through the real store: one event = a node save plus an edge save, in op order (each op its own
-    // group today) against the same pairs with each chunk's node saves ahead of its edge saves.
+    // Through the real store: one event = a node save plus an edge save, in op order, against the same
+    // pairs with each chunk's node saves ahead of its edge saves, plus plain-only and history-only controls
+    // of the same op count. Before statementOrder grouped edge saves (flow batch-partition-node-and-edge-
+    // saves), alternating ran one group per op: 19979 vs 1249 ms; after, 1246 vs 1236 ms, controls unmoved.
     @Test fun `real store - alternating node and edge saves in a batch`() = withSchema {
         ddl(
             "CREATE TABLE $schema.nodes (LIKE abyss.nodes INCLUDING ALL)",
@@ -268,25 +270,30 @@ class EdgeHistoryProbeTest {
         val store = YugabytePersistentStore.create(
             ysqlUrl = url, ysqlUser = "abyss", ysqlPassword = "abyss", ysqlSchema = schema, ysqlMaxPoolSize = 2,
             module = SerializersModule {
-                polymorphic(NodeLike::class) { subclass(YbTestNode::class) }
+                polymorphic(NodeLike::class) { subclass(YbTestNode::class); subclass(YbHistNode::class) }
                 polymorphic(EdgeLike::class) { subclass(YbTestEdge::class) }
             },
         )
         val pairs = 5_003
         val hub = Uuid.random()
         fun AbyssStoreTransactionLike.node(u: Uuid) = saveNode(UuidKeyAdapter.toNodeId(u), YbTestNode(id = u, name = "n"), emptySet())
+        fun AbyssStoreTransactionLike.hist(u: Uuid) = saveNode(UuidKeyAdapter.toNodeId(u), YbHistNode(id = u, name = "h"), emptySet())
         fun AbyssStoreTransactionLike.edge(u: Uuid) =
             saveEdge(UuidKeyAdapter.toNodeId(u), UuidKeyAdapter.toNodeId(hub), YbTestEdge(fromId = u, toId = hub, label = "e"), emptySet())
         try {
-            val ms = measure(listOf("alternating", "nodes_then_edges")) { v ->
-                val ids = List(pairs) { Uuid.random() }
+            val ms = measure(listOf("alternating", "nodes_then_edges", "plain_only", "history_only")) { v ->
+                val ids = List(if (v.endsWith("_only")) pairs * 2 else pairs) { Uuid.random() }
                 val d = timed { runBlocking {
                     assertEquals(null, store.batchTransaction(batchSize) {
-                        if (v == "alternating") ids.forEach { node(it); edge(it) }
-                        else ids.chunked(batchSize / 2).forEach { c -> c.forEach { node(it) }; c.forEach { edge(it) } }
+                        when (v) {
+                            "alternating" -> ids.forEach { node(it); edge(it) }
+                            "plain_only" -> ids.forEach { node(it) }
+                            "history_only" -> ids.forEach { hist(it) }
+                            else -> ids.chunked(batchSize / 2).forEach { c -> c.forEach { node(it) }; c.forEach { edge(it) } }
+                        }
                     }.leftOrNull()?.toString())
                 } }
-                ddl("TRUNCATE $schema.nodes, $schema.edges")
+                ddl("TRUNCATE $schema.nodes, $schema.edges, $schema.node_history")
                 d
             }
             report("event", ms, pairs * 2, "nodes_then_edges")
