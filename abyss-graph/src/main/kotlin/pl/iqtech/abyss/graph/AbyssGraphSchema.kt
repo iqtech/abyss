@@ -353,6 +353,13 @@ internal fun <ID> Op.toNodeOp(adapter: KeyAdapter<ID>, width: SchemaTagWidth, he
     is Op.RemoveCrossEdge -> crossSchemaEndpoints(edgeClass, fromId, toId, width, headerless).let { (f, t) -> NodeOp.RemoveEdge(f, t, crossSchemaEdgeType(edgeClass)) }
 }
 
+// modifyEdge removes the old edge only when the transform moved the key. On the same key the add alone is the
+// update: a remove would reset the row (tags, created_at), delete the other layer's copy, hide the edge from
+// concurrent readers until the add lands, and split a batch into two round trips per edge. The keys alone decide,
+// not whether the read found an edge: readEdge doesn't see an add staged in the same transaction.
+private fun EdgeLike<*, *>.hasKey(fromId: Any?, toId: Any?, type: String) =
+    this.fromId == fromId && this.toId == toId && this::class.serialName() == type
+
 internal class BufferedTransaction<ID>(
     private val readNode: suspend (ID) -> NodeLike<ID>?,
     private val readEdge: suspend (ID, ID, String) -> EdgeLike<ID, ID>?
@@ -370,8 +377,9 @@ internal class BufferedTransaction<ID>(
         ops += Op.AddNode(transform(readNode(id)), null, tags)
     }
     override suspend fun modifyEdge(fromId: ID, toId: ID, type: String, tags: Set<String>, transform: (EdgeLike<ID, ID>?) -> EdgeLike<ID, ID>) {
-        ops += Op.RemoveEdge(fromId, toId, type)
-        ops += Op.AddEdge(transform(readEdge(fromId, toId, type)), null, tags)
+        val edge = transform(readEdge(fromId, toId, type))
+        if (!edge.hasKey(fromId, toId, type)) ops += Op.RemoveEdge(fromId, toId, type)
+        ops += Op.AddEdge(edge, null, tags)
     }
 }
 
@@ -393,7 +401,8 @@ private class BufferedEphemeralTransaction<ID>(
         ops += Op.AddNode(transform(readNode(id)), ttl, tags)
     }
     override suspend fun modifyEdge(fromId: ID, toId: ID, type: String, tags: Set<String>, transform: (EdgeLike<ID, ID>?) -> EdgeLike<ID, ID>) {
-        ops += Op.RemoveEdge(fromId, toId, type)
-        ops += Op.AddEdge(transform(readEdge(fromId, toId, type)), ttl, tags)
+        val edge = transform(readEdge(fromId, toId, type))
+        if (!edge.hasKey(fromId, toId, type)) ops += Op.RemoveEdge(fromId, toId, type)
+        ops += Op.AddEdge(edge, ttl, tags)
     }
 }
