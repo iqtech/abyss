@@ -1,3 +1,9 @@
+## [0.37.6] - 2026-12-23
+
+- `modifyEdge` deletes the old edge only when the transform moves its key (from, to, type). On the same key it used to delete and re-add: `created_at` and tags were reset, `ephemeral { modifyEdge }` deleted the persistent edge, and a concurrent traversal could miss the edge between the two cache writes. Batched same-key modifies now group into one statement: 1,001 edges 2,846 → 450 ms (352 → 2,226 ops/s). A batched retarget still costs two round trips per edge
+- **Behaviour change:** tags passed to a same-key `modifyEdge` are added to the edge's existing tags instead of replacing them. To drop a tag, use `removeEdge` + `addEdge`
+- `ysql-schema.sql` documents the `node_history` cleanup to run after adding `@WithHistory` to an existing type, or before putting it back on one that had it: leftover rows make a save of a re-created id fail with a duplicate key
+
 ## [0.37.5] - 2026-12-07
 
 - Store scans (`scanNodesOfType`, `scanNodeIds`, `scanEdgeIds`) read one `SERIALIZABLE READ ONLY DEFERRABLE` snapshot. Before, a scan crossing tablets under concurrent writes either silently returned duplicate rows from mixed snapshots (`scanNodesOfType`: 80,001 rows for 60,001) or failed with `Restart read required`. The read takes no locks, and each scan (each fan-out worker) waits out `max_clock_skew_usec` once, ~500 ms by default. The fan-out and tag scans now stream (`fetchSize` honoured) instead of pulling whole ranges into memory
