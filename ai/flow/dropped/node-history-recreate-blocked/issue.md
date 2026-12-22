@@ -28,7 +28,7 @@ ALTER TABLE abyss.nodes ALTER COLUMN version
 
 Existing rows keep their versions, and ids that are already blocked start above their old rows. Measured on an
 edge history table, not on nodes: same cost (954 vs 950 ms, 10,010 saves), see
-`ai/flow/2. Discuss/edge-history`, whose `probes/` holds both probes.
+`probes/EdgeHistoryDesignProbe.kt`.
 
 ## Behaviour change
 
@@ -39,3 +39,23 @@ one life of the id. To check: tests asserting exact versions (`NodeVersionTest`,
 ## Test
 
 Red first: the three steps above through two real stores, asserting that the re-create commits.
+
+## Dropped
+
+Date: 2026-12-23
+From step: 0. Issues
+Reason: no code change needed (cane). The id is blocked only while leftover history rows exist, and only pods
+without the annotation leave them, so one `DELETE` after the rollout clears it. It's documented in
+`ysql-schema.sql`, next to the `ALTER` notes:
+
+```sql
+DELETE FROM abyss.node_history h WHERE NOT EXISTS
+    (SELECT 1 FROM abyss.nodes n WHERE n.id = h.node_id AND n.version >= h.version);
+```
+
+Verified by execution (`probes/cleanup.sql`, dev YB, the store's upserts as raw SQL): it unblocks an id an old
+pod deleted, and one an old pod deleted and re-created, and leaves healthy nodes' history alone. Without the
+version condition the second case stays blocked, because the node exists again at version 1. In that case the
+earlier life's version 1 row stays as the first history entry.
+
+Versions keep starting at 1. The clock-seeded default above also worked but changes what a version means.

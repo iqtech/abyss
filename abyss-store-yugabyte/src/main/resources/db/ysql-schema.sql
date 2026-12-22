@@ -36,6 +36,13 @@ CREATE INDEX IF NOT EXISTS idx_nodes_tags  ON abyss.nodes USING GIN (tags);
 -- created earlier read as version 1 with no history row; history starts at the migration.
 -- ALTER TABLE abyss.nodes ADD COLUMN version BIGINT NOT NULL DEFAULT 1;
 -- The node_history CREATE TABLE below is idempotent, run it as it stands.
+--
+-- After adding @WithHistory to an existing type, once the last pod without it is gone: those pods delete a
+-- node without its history, and a save of the re-created id then fails with a duplicate key on
+-- node_history_pkey. This removes the leftover rows, of deleted and of re-created nodes. Run it too before
+-- putting the annotation back on a type that had it before.
+-- DELETE FROM abyss.node_history h WHERE NOT EXISTS
+--     (SELECT 1 FROM abyss.nodes n WHERE n.id = h.node_id AND n.version >= h.version);
 
 -- ── node_history ─────────────────────────────────────────────────────────────
 -- One row per committed state of a @WithHistory node. Every access has the id, so
